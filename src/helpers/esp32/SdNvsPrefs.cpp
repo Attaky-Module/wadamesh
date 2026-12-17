@@ -9,6 +9,8 @@
 #include <SD.h>
 #endif
 #include <SPIFFS.h>
+#include <string>
+#include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -207,8 +209,14 @@ static bool parsePayload(const uint8_t* data, size_t len, std::vector<SdNvsPrefs
   return true;
 }
 
-static bool readLegacyFile(fs::FS* fs, const char* path, std::vector<SdNvsPrefs::Kv>& out) {
+// `existed` (optional) reports whether the file was found, so callers can tell
+// "absent" from "present but unreadable" without probing again: on SPIFFS every
+// lookup of a missing name scans the whole partition (0.15-0.6 s on 3.4 MB).
+static bool readLegacyFile(fs::FS* fs, const char* path, std::vector<SdNvsPrefs::Kv>& out,
+                           bool* existed = nullptr) {
+  if (existed) *existed = false;
   if (!fs || !fs->exists(path)) return false;
+  if (existed) *existed = true;
   File f = fs->open(path, FILE_READ);
   if (!f) return false;
   const size_t size = f.size();
@@ -220,13 +228,16 @@ static bool readLegacyFile(fs::FS* fs, const char* path, std::vector<SdNvsPrefs:
 }
 
 static bool readSnapshot(fs::FS* fs, const char* path, std::vector<SdNvsPrefs::Kv>& out,
-                         uint32_t& generation, bool trace_io = false, char slot = 0) {
+                         uint32_t& generation, bool trace_io = false, char slot = 0,
+                         bool* existed = nullptr) {
+  if (existed) *existed = false;
   if (!fs) return false;
   bool exists = false;
   {
     PrefsIoPhase io(trace_io, "verify-stat", path, slot);
     exists = fs->exists(path);
   }
+  if (existed) *existed = exists;
   if (!exists) return false;
   File f;
   {
@@ -266,6 +277,72 @@ static bool readSnapshot(fs::FS* fs, const char* path, std::vector<SdNvsPrefs::K
   return true;
 }
 
+// ------------------------ SPIFFS presence index ------------------------
+// SPIFFS has no directory structure: looking up a name that is NOT there scans
+// every object-index page of the partition (0.15-0.6 s each on the 3.4 MB
+// Attaky partition). A fresh namespace costs three such misses (slot a, slot b,
+// released single file), and several namespaces are read at every boot that
+// are normally never written (keyboard rotation, ...). One listing of the prefs
+// directory costs about one miss and answers all of them.
+//
+// Safety: the index only ever answers "definitely absent" for paths under the
+// prefs dir on internal SPIFFS. Every snapshot this module writes is added
+// BEFORE the file is opened, and this module is the only writer of that dir,
+// so a present file is never reported absent. Stale entries (a file removed by
+// a factory format) only cost a real probe. SD is never indexed: a card can be
+// swapped underneath us.
+static SemaphoreHandle_t        s_idx_mutex = nullptr;
+static int                      s_idx_state = -1;   // -1 not built, 0 unusable, 1 valid
+static std::vector<std::string> s_idx_paths;
+
+static bool idxApplies(fs::FS* fs, const char* path) {
+  if (fs != (fs::FS*)&SPIFFS || !path || !s_file_dir[0]) return false;
+  const size_t n = strlen(s_file_dir);
+  return strncmp(path, s_file_dir, n) == 0 && path[n] == '/';
+}
+
+static void idxNoteWrite(fs::FS* fs, const char* path) {
+  if (!idxApplies(fs, path) || !s_idx_mutex) return;
+  xSemaphoreTake(s_idx_mutex, portMAX_DELAY);
+  if (s_idx_state == 1) {
+    bool have = false;
+    for (const auto& e : s_idx_paths) if (e == path) { have = true; break; }
+    if (!have) s_idx_paths.emplace_back(path);
+  }
+  xSemaphoreGive(s_idx_mutex);
+}
+
+// True only when the index proves `path` does not exist.
+static bool idxKnownAbsent(fs::FS* fs, const char* path) {
+  if (!idxApplies(fs, path)) return false;
+  if (!s_idx_mutex) return false;   // created by useFile()
+  xSemaphoreTake(s_idx_mutex, portMAX_DELAY);
+  if (s_idx_state < 0) {
+    s_idx_state = 0;
+    File dir = fs->open(s_file_dir);
+    if (dir && dir.isDirectory()) {
+      s_idx_state = 1;
+      for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        const char* fp = f.path();
+        if (!fp || !fp[0]) { s_idx_state = 0; f.close(); break; }   // can't trust the listing
+        s_idx_paths.emplace_back(fp);
+        f.close();
+      }
+      dir.close();
+    }
+    if (s_idx_state != 1) s_idx_paths.clear();
+    Serial.printf("[PREFS] presence index %s: %u files\n", s_idx_state == 1 ? "ok" : "off",
+                  (unsigned)s_idx_paths.size());
+  }
+  bool absent = false;
+  if (s_idx_state == 1) {
+    absent = true;
+    for (const auto& e : s_idx_paths) if (e == path) { absent = false; break; }
+  }
+  xSemaphoreGive(s_idx_mutex);
+  return absent;
+}
+
 static bool writeSnapshot(fs::FS* fs, const char* legacy_path, char slot, uint32_t generation,
                           const std::vector<SdNvsPrefs::Kv>& kv) {
   if (!fs) return false;
@@ -296,6 +373,7 @@ static bool writeSnapshot(fs::FS* fs, const char* legacy_path, char slot, uint32
   // picks the other one, and a legacy single file is never the target), so deleting
   // it and writing it fresh cannot lose them.
   for (int attempt = 0; attempt < 2; ++attempt) {
+    idxNoteWrite(fs, path);   // before the open: a half-written file must still be probed
     if (attempt) {
       Serial.printf("[PREFS] slot %c of %s would not take a write; recreating it\n", slot, legacy_path);
       PrefsIoPhase io(true, "remove", path, slot);
@@ -414,6 +492,7 @@ void SdNvsPrefs::useFile(fs::FS* fs, const char* dir) {
   strncpy(s_file_dir, (dir && dir[0]) ? dir : "/prefs", sizeof(s_file_dir) - 1);
   s_file_dir[sizeof(s_file_dir) - 1] = '\0';
   s_file_mode = true;
+  if (!s_idx_mutex) s_idx_mutex = xSemaphoreCreateMutex();
   ensureWorker();
   Serial.printf("[PREFS] backend = FILE %s\n", s_file_dir);
 }
@@ -586,8 +665,13 @@ bool SdNvsPrefs::sdLoad() {
       !slotPath(_path, 'b', path_b, sizeof(path_b))) return false;
   std::vector<Kv> a, b, loaded;
   uint32_t gen_a = 0, gen_b = 0;
-  const bool ok_a = readSnapshot(fs, path_a, a, gen_a);
-  const bool ok_b = readSnapshot(fs, path_b, b, gen_b);
+  bool seen_a = false, seen_b = false, seen_legacy = false;
+  // A namespace with none of its three files on internal flash is a fresh one;
+  // skip the three full-partition misses (see the presence index above).
+  const bool fresh = idxKnownAbsent(fs, path_a) && idxKnownAbsent(fs, path_b) &&
+                     idxKnownAbsent(fs, _path);
+  const bool ok_a = !fresh && readSnapshot(fs, path_a, a, gen_a, false, 0, &seen_a);
+  const bool ok_b = !fresh && readSnapshot(fs, path_b, b, gen_b, false, 0, &seen_b);
   uint32_t generation = 0;
   char active = 0;
   bool legacy_present = false;
@@ -599,10 +683,10 @@ bool SdNvsPrefs::sdLoad() {
   } else {
     // Migrate the released single-file format. Parsing is all-or-nothing;
     // defaults never replace a corrupt namespace.
-    if (readLegacyFile(fs, _path, loaded)) {
+    if (!fresh && readLegacyFile(fs, _path, loaded, &seen_legacy)) {
       legacy_present = true;
       migrate = true;
-    } else if (fs->exists(_path) || fs->exists(path_a) || fs->exists(path_b)) {
+    } else if (seen_legacy || seen_a || seen_b) {
       Serial.printf("[PREFS] no valid snapshot for %s\n", _path);
       return false;
     }

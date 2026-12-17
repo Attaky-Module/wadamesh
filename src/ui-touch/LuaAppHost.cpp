@@ -38,6 +38,7 @@ extern const lv_font_t* luaHostFontForSize(int size_class);       // 12/14/16 ->
 extern const lv_font_t* luaHostBoldFontForSize(int size_class);   // the SemiBold face of a size class
 extern void             luaHostToast(const char* msg, int ms);    // showAlert passthrough
 extern bool             luaHostBeep();
+extern bool             luaHostHasSdSlot();   // CAP_SD and this unit actually has the slot
 extern void             luaHostSetSelectionGlow(lv_obj_t* obj, bool selected);
 extern uint32_t         luaHostPanelColor();                      // wada.ui.panel defaults (live theme)
 extern uint32_t         luaHostBorderColor();
@@ -1176,13 +1177,14 @@ int sysCaps(lua_State* L) {
   lua_pushboolean(L, CAP_LUA_SDK_EXT);  lua_setfield(L, -2, "sdk_ext");
   lua_pushboolean(L, CAP_KEYBOARD);     lua_setfield(L, -2, "keyboard");
   lua_pushboolean(L, CAP_TOUCH);        lua_setfield(L, -2, "touch");
-  lua_pushboolean(L, CAP_SD);           lua_setfield(L, -2, "sd");
-  lua_pushboolean(L, CAP_LUA_SD_READ);  lua_setfield(L, -2, "sd_list");
-  lua_pushboolean(L, CAP_LUA_SD_LIST);  lua_setfield(L, -2, "sd_clean");   // wada.sd.check/remove + list paging
+  const bool sd_slot = luaHostHasSdSlot();
+  lua_pushboolean(L, sd_slot);                    lua_setfield(L, -2, "sd");
+  lua_pushboolean(L, CAP_LUA_SD_READ && sd_slot); lua_setfield(L, -2, "sd_list");
+  lua_pushboolean(L, CAP_LUA_SD_LIST && sd_slot); lua_setfield(L, -2, "sd_clean");   // wada.sd.check/remove + list paging
   lua_pushboolean(L, CAP_LUA_AUDIO);    lua_setfield(L, -2, "audio");
   lua_pushboolean(L, CAP_LUA_AUDIO);    lua_setfield(L, -2, "audio_wav");
   lua_pushboolean(L, CAP_LUA_AUDIO);    lua_setfield(L, -2, "audio_mp3");
-  lua_pushboolean(L, CAP_LUA_AUDIO && CAP_LUA_SD_READ);
+  lua_pushboolean(L, CAP_LUA_AUDIO && CAP_LUA_SD_READ && sd_slot);
   lua_setfield(L, -2, "audio_sd");
   // Feature flags for the calls added after the first extended SDK shipped, so
   // an app can degrade instead of erroring on firmware that predates them.
