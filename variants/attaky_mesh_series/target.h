@@ -9,8 +9,12 @@ extern "C" void set_boot_phase(int phase);
 #define RADIOLIB_STATIC_ONLY 1
 #include <RadioLib.h>
 #include <helpers/radiolib/RadioLibWrappers.h>
+#include "AttakyCommModule.h"
+// (Included before CustomSX1262.h: its inline std_init() expands
+// SX126X_DIO3_TCXO_VOLTAGE / SX126X_RXEN into calls to the accessors it declares.)
+
 #include <AttakyMeshSeriesBoard.h>
-#include <helpers/radiolib/CustomSX1262Wrapper.h>
+#include "AttakySX1262Wrapper.h"
 #include <helpers/AutoDiscoverRTCClock.h>
 #include "../../src/helpers/ClockFloorRTC.h"
 #include <helpers/SensorManager.h>

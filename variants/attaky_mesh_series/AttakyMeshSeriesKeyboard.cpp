@@ -47,6 +47,12 @@ static const uint8_t SHIFT_HALF = 0, SHIFT_ROW = 3, SHIFT_COL = 0;
 static bool     s_inited      = false;
 static bool     s_present[2]  = { false, false };
 static uint8_t  s_notify_color = ATTAKY_NOTIFY_OFF;
+
+// The T9 keyboard is a single expander at 0x5B, the address of the bottom keyboard's
+// right half, with another key layout. Only the bottom keyboard has 0x5A, so the key
+// maps below apply only with that half present; a T9 alone leaves typing to the
+// on-screen keys (its RGB light is wired the same and still works).
+static inline bool bottomKeyboard() { return s_present[0]; }
 static uint8_t  s_prev[2][5]  = { { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
                                   { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
 
@@ -147,7 +153,7 @@ void attakyKeyboardPoll(bool active) {
   ensureInit();
   reprobe();
 
-  if (!active) {
+  if (!active || !bottomKeyboard()) {
     for (int h = 0; h < 2; h++)
       for (int r = 0; r < 5; r++) s_prev[h][r] = 0xFF;
     ringClear();
@@ -193,7 +199,7 @@ int attakyKeyboardReadKey() {
   return b;
 }
 
-bool attakyKeyboardPresent() { return s_present[0] || s_present[1]; }
+bool attakyKeyboardPresent() { return bottomKeyboard(); }
 
 bool attakyKeyboardSetNotificationColor(uint8_t color_mask) {
   s_notify_color = color_mask & 0x07u;

@@ -1,3 +1,84 @@
+<div align="center">
+
+  <a href="https://attaky.com">
+    <img alt="Attaky" src="./.github/attaky-logo-horizontal.png" width="32%" />
+  </a>
+
+  <h2>WadaMesh firmware for the Attaky Mesh series</h2>
+
+  <p>
+    <img src="https://img.shields.io/badge/board-Attaky_Core_1.0-C0252B?style=flat-square" alt="Attaky Core 1.0" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-GPL_3.0-blue?style=flat-square" alt="License" /></a>
+    <a href="https://discord.attaky.com"><img src="https://img.shields.io/badge/Discord-attaky-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord" /></a>
+  </p>
+
+  <a href="https://attaky.com">Attaky home</a>
+  &nbsp;·&nbsp;
+  <a href="https://discord.attaky.com">Discord</a>
+
+</div>
+
+> This repository is a fork of [WadaMesh](https://github.com/ALLFATHER-BV/wadamesh),
+> originally developed by ALLFATHER-BV, last modified by Attaky on **2026-12-23** from
+> upstream **`beta_112`**, to add support for the **Attaky Mesh series** of off-grid LoRa
+> devices. Inherits WadaMesh's **GPL-3.0-or-later** license.
+
+## Compatible devices
+
+One firmware for every Attaky Mesh build on Attaky Core 1.0. It detects a LoRa / GPS or a
+LoRa Pager module when it starts, and asks which LoRa Pager is fitted:
+
+- **LoRa / GPS 1.0** — Mesh Pocket Junior, Mesh Deck Junior, Mesh Station Junior
+- **LoRa Pager 1.0** — Mesh Pocket Pager, Mesh Deck Pager, Mesh Station Pager, and the
+  Pocket, Deck, Portrait and T9 Pager 6X builds
+- **LoRa Pager 1W 1.0** — Mesh Station Pager 1W, and the Pocket, Deck, Portrait and T9
+  Pager 1W 6X builds
+
+On T9 builds, type on the touchscreen: the T9 keys are not supported yet.
+
+## What this fork adds on top of WadaMesh
+
+- **Attaky Core 1.0 build target** — the `attaky_mesh_series_companion_radio_touch`
+  PlatformIO environment
+- **Display and touch** — the landscape touchscreen interface on the Attaky panel
+- **LoRa and GPS** — off-grid mesh radio and positioning on the Attaky LoRa / GPS, LoRa Pager
+  and LoRa Pager 1W modules, detected at startup
+- **LoRa Pager extras** — microSD storage, notification buzzer and vibration
+- **Region and transmit power** — the user picks the region and the LoRa Pager module; the
+  power is set in dBm and limited for that region
+- **Battery telemetry** — battery level from the Attaky power modules
+- **Hardware keyboard** — the optional Attaky keyboard module alongside the on-screen
+  keyboard, including the setup wizard
+
+The Attaky board code lives in its own variant and build environment. A few small fixes
+in the shared touch UI (keyboard focus in settings fields and the setup wizard, and a
+storage guard) also apply to other boards; everything else in upstream WadaMesh is
+unchanged.
+
+## Build & flash
+
+Install [PlatformIO](https://platformio.org/), clone this repository, then build or upload
+the Attaky environment:
+
+```bash
+git clone -b release-master https://github.com/Attaky-Module/wadamesh.git
+cd wadamesh
+pio run -e attaky_mesh_series_companion_radio_touch
+pio run -e attaky_mesh_series_companion_radio_touch -t upload --upload-port <port>
+```
+
+Or install it from the Attaky firmware store in your browser.
+
+## Support
+
+- **Attaky Mesh series / this fork** — Attaky [Discord](https://discord.attaky.com)
+- **WadaMesh upstream firmware** — file at
+  [`ALLFATHER-BV/wadamesh`](https://github.com/ALLFATHER-BV/wadamesh/issues)
+
+---
+
+# ↓ Upstream WadaMesh README ↓
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/wadamesh-readme-dark.svg">

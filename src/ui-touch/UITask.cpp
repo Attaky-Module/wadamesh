@@ -99,11 +99,14 @@ static void* wadaMp3Scratch() { return s_wada_mp3_scratch; }
 #endif
 #if defined(HAS_CROWPANEL_35)
   #include <CrowPanel35SD.h>
-#elif defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8)
+#elif defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)
   #include <SD.h>             // microSD — T-Deck/M9 on the LoRa SPI, V4-R8 on the TFT SPI
   #include "SdFastClock.h"    // post-mount operating-clock raise (SD_SPI_FAST_HZ boards)
   #include "sd_diskio.h"      // internal Arduino-SD drive helpers (sdcard_init / sd_*_raw)
   extern SPIClass* tdeckSharedSPI();
+  #if defined(HAS_ATTAKY_MESH_V19_SD)
+    extern SPIClass* attakyMeshSeriesSharedSPI();
+  #endif
   // FatFs mkfs (the prebuilt ESP-IDF compiles f_setlabel OUT — FF_USE_LABEL=0 —
   // so the "MESHCOMOD" volume label is written by hand via sd_*_raw, below).
   extern "C" int f_mkfs(const char* path, uint8_t opt, uint32_t au, void* work, unsigned len);
@@ -261,6 +264,13 @@ static_assert(ChannelSenderSplit::kMaxWireName >= (size_t)UITask::MAX_SENDER_NAM
   #endif
   #if defined(ATTAKY_MESH_SERIES)
     #include <AttakyMeshSeriesKeys.h>
+  #endif
+  #if defined(HAS_ATTAKY_MESH_MOTOR)
+    #include <AttakyMeshSeriesHaptic.h>
+  #endif
+  #if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    #include <AttakyCommModule.h>   // one firmware, module (and its SD/sound) found at boot
+    #include <AttakyRadioConfig.h>  // Pager variant, region, TX power limits
   #endif
   #include "KeyboardLayouts.h"
   #include "i18n.h"
@@ -2660,7 +2670,7 @@ static void maxPreviewWavFile(const char* prefpath) {
 #endif  // HAS_TDECK_GT911 || TLORA_PAGER || HAS_TDECK_MAX
 
 // ---- Unified UI notification sound (T-Deck I2S / pager codec / Heltec V4 + Elecrow M9
-//      piezo / T-Display P4, T-Deck Max and Wio Tracker L2 ES8311 codec) ----
+//      piezo + Attaky v1.9 piezo / T-Display P4, T-Deck Max and Wio Tracker L2 ES8311 codec) ----
 // One source of truth: device_caps.h computes the same board list as CAP_SOUND.
 #if CAP_SOUND
   #define HAS_UI_SOUND 1
@@ -2764,9 +2774,30 @@ static void l2PlayNotifySlot(int slot) {
 }
 #endif
 
-#if defined(HELTEC_V4_BUZZER_PIN) || defined(THINKNODE_M9_BUZZER_PIN)
+// Hardware that a compile-time capability promises but a given unit may lack.
+// Attaky builds one firmware for two communication modules; the SD slot,
+// buzzer and motor exist only on the 1.9 module, detected at boot. Everywhere
+// else these are the compile-time answer (true).
+static inline bool uiHwHasSdSlot() {
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  return attakyModuleHasSdSlot();
+#else
+  return true;
+#endif
+}
+static inline bool uiHwHasSound() {
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  return attakyModuleHasSound();
+#else
+  return true;
+#endif
+}
+
+#if defined(HELTEC_V4_BUZZER_PIN) || defined(THINKNODE_M9_BUZZER_PIN) || defined(ATTAKY_MESH_SERIES_BUZZER_PIN)
 #if defined(HELTEC_V4_BUZZER_PIN)
   #define UI_BUZZER_PIN HELTEC_V4_BUZZER_PIN
+#elif defined(ATTAKY_MESH_SERIES_BUZZER_PIN)
+  #define UI_BUZZER_PIN ATTAKY_MESH_SERIES_BUZZER_PIN
 #else
   #define UI_BUZZER_PIN THINKNODE_M9_BUZZER_PIN
 #endif
@@ -2872,8 +2903,13 @@ static inline void uiPlaySlot(int slot) {
   l2PlayNotifySlot(slot);                // ES8311 codec chimes (same patterns as the T-Deck)
 #elif defined(TLORA_PAGER)
   pagerPlayNotifySlot(slot);
-#elif defined(HELTEC_V4_BUZZER_PIN) || defined(THINKNODE_M9_BUZZER_PIN)
-  v4BuzzerBeep(slot == TOUCH_SND_MEN);   // mention = higher trill; msg/DM = the lower chime
+#elif defined(HELTEC_V4_BUZZER_PIN) || defined(THINKNODE_M9_BUZZER_PIN) || defined(ATTAKY_MESH_SERIES_BUZZER_PIN)
+  if (uiHwHasSound()) {
+    v4BuzzerBeep(slot == TOUCH_SND_MEN);   // mention = higher trill; msg/DM = the lower chime
+#if defined(HAS_ATTAKY_MESH_MOTOR)
+    attakyHapticNotifyPulse();             // vibrate alongside the chime
+#endif
+  }
 #elif defined(HAS_TANMATSU)
   tanBeep();   // single codec tick on these boards (no per-slot sounds)
 #endif
@@ -3218,7 +3254,10 @@ static void batteryTapCb(lv_event_t* e);   // fwd decl (defined near the battery
 // Defined here, not in main.cpp: the P4 targets build this file but not that one.
 volatile bool g_usb_files_owns_serial = false;
 static volatile uint32_t g_sd_io_ms = 0;
-static inline void markSdIo() { const uint32_t t = millis(); g_sd_io_ms = t ? t : 1; }
+static inline void markSdIo() {
+  if (!uiHwHasSdSlot()) return;   // no card slot: never light the SD activity LED
+  const uint32_t t = millis(); g_sd_io_ms = t ? t : 1;
+}
 
 // Async mesh-request activity: a small spinner glyph in the status bar while a
 // request is sending or awaiting a reply. markMeshRequest() stamps a send; the
@@ -4992,6 +5031,11 @@ struct SettingsModalState {
   /** Transports modal: live STA line (IP when connected, else Arduino WiFi status). */
   lv_obj_t* wifi_sta_status_l;
   lv_obj_t* radio_preset_dd;
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  lv_obj_t* atk_module_dd;
+  lv_obj_t* atk_region_dd;
+  lv_obj_t* atk_tx_dd;
+#endif
   /** Radio page: the airtime readout's values (duty-cycle ceiling, time on air). */
   lv_obj_t* radio_duty_val;
   lv_obj_t* radio_toa_val;
@@ -5083,7 +5127,9 @@ static bool meshRadioPresetMatches(const MeshRadioPreset& p, const NodePrefs* pr
   if (std::fabs(prefs->bw - p.bw_khz) > 0.02) return false;
   if (prefs->sf != p.sf) return false;
   if (prefs->cr != p.cr) return false;
+#if !defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)   // power is a setting of its own there
   if (prefs->tx_power_dbm != meshPresetTxDbm(p)) return false;
+#endif
   const double exp_af = (double)meshPresetAirtimeFactor(p.airtime_limit_pct);
   const double old_af = static_cast<double>(p.airtime_limit_pct) / 100.0;   // pre-#161 buggy write
   const double cur    = static_cast<double>(prefs->airtime_factor);
@@ -5157,6 +5203,25 @@ static void healPresetAirtimeFactor() {
   }
 }
 
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+// What the radio puts out now, in whole dBm.
+static int attakyTxOutputDbm(const NodePrefs* prefs) {
+  return attakyOutputDbm(attakyTxModule(), attakyLimitDrive(prefs->tx_power_dbm));
+}
+// The TX power a picked preset asks for, taken by the next saveRadioParams(). The page
+// has no TX field: the power has its own dropdown, which applies by itself.
+static constexpr int kAttakyNoPresetTx = INT8_MIN;
+static int s_atk_preset_tx = kAttakyNoPresetTx;
+static void attakySettingsRefresh();
+// A preset outside the current region's band means the unit moved: follow it, so the
+// limit matches the band in use. Inside the band the user's own region stays.
+static bool attakyAdoptPresetRegion(const MeshRadioPreset& p) {
+  const uint8_t to = attakyPresetRegion(p.label, p.freq_mhz);
+  if (to == kAttakyRegionUnset || attakyRegionCovers(attakyPowerRegion(), p.freq_mhz)) return false;
+  return attakySetPowerRegion(to);
+}
+#endif
+
 static void applyMeshRadioPresetFields(unsigned preset_idx) {
   if (preset_idx >= k_mesh_radio_preset_count || !g_set_modal.freq_ta) return;
   kbMirrorSyncToReal();
@@ -5170,8 +5235,12 @@ static void applyMeshRadioPresetFields(unsigned preset_idx) {
   lv_textarea_set_text(g_set_modal.sf_ta, buf);
   snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(p.cr));
   lv_textarea_set_text(g_set_modal.cr_ta, buf);
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  s_atk_preset_tx = meshPresetTxDbm(p);
+#else
   snprintf(buf, sizeof(buf), "%d", static_cast<int>(meshPresetTxDbm(p)));   // already clamped: no "TX max" alert
   lv_textarea_set_text(g_set_modal.tx_ta, buf);
+#endif
   // #161: MeshCore's airtime_factor is a TX pacing multiplier -- the core's Dispatcher runs at
   // duty = 1/(1+af). A 10% duty limit therefore needs af = 9, NOT 0.10: the old pct/100 write
   // configured every preset user's radio to ~91% duty (and the Home meter honestly said so).
@@ -5195,7 +5264,19 @@ static void radioPresetChangedCb(lv_event_t* e) {
   // Apply it now. Picking a preset used to only fill in the fields below, and a
   // dropdown never blurs a field, so nothing reached the radio or flash unless
   // the user also tapped Apply — leaving the screen threw the choice away.
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  const bool region_changed = attakyAdoptPresetRegion(k_mesh_radio_presets[idx]);
   saveRadioParams(false);
+  attakySettingsRefresh();
+  if (region_changed && g_lv.task) {
+    const AttakyRegion& r = kAttakyRegions[attakyRegionIndex(attakyPowerRegion())];
+    char m[64];
+    snprintf(m, sizeof m, TR("Region: %s, max %u dBm"), r.label, (unsigned)r.limit_dbm);
+    g_lv.task->showAlert(m, 2200);
+  }
+#else
+  saveRadioParams(false);
+#endif
 }
 
 /** Subtitle labels on Set tab section rows (titles are static; see `refreshSettingsSectionSubtitles`). */
@@ -10054,6 +10135,14 @@ static bool s_seg_stale_purge = false;
 // the still-authoritative old-format file on the next boot) — it retries the
 // migration instead.
 static bool s_seg_store_ready = false;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+// v1.9 has no card-detect line, so the cached card state can outlive the card.
+// History may only be flushed or migrated once the boot load established a valid
+// generation: loaded from a readable store, or a store proven readable and empty.
+static bool s_v19_hist_gen_ok = false;
+static bool s_v19_hist_load_io_failed = false;   // boot load hit an unreadable store or a failed migration
+static bool s_v19_persist_ok = false;            // last persistHistoryNow() landed both files
+#endif
 // Durability watermark: highest seq that has landed in a segment file. Ring
 // records with seq above it are the pending-append backlog. Loop-task-owned;
 // advanced only when a write is COMMITTED (worker job observed ok, or a sync
@@ -10175,6 +10264,16 @@ static bool      s_setup_ble_touched = false;  // the user flipped it; only then
 static void setupWizardOpen();            // fwd: re-trigger the flow (Device settings button)
 static void setupShowStep(int step);      // fwd: the M9 Back key steps the wizard, same as its on-screen Back
 static void setupRerunCb(lv_event_t* e);  // fwd: "Run setup again" button callback
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+// Two pages ahead of the welcome page. Negative, so every "step > 0" Back handler
+// leaves them to their own buttons.
+static constexpr int kAtkStepModule = -2;
+static constexpr int kAtkStepRegion = -1;
+static bool s_atk_setup_all  = false;   // ask again although already answered ("Run setup again")
+static bool s_atk_setup_only = false;   // only these pages: a unit set up before they existed
+static bool s_atk_module_page = false;  // shown in this run, so the region page can go back to it
+static bool attakySetupBack();          // true when the step is one of these two
+#endif
 
 // Our release number (the N in "beta_N"); -1 if this isn't a tagged build.
 static int firmwareReleaseN() {
@@ -11576,6 +11675,11 @@ static void kbMirrorEnsureCreated() {
   lv_obj_set_style_pad_ver(s_kb_mirror_root, 6, LV_PART_MAIN);
   lv_obj_clear_flag(s_kb_mirror_root, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(s_kb_mirror_root, LV_OBJ_FLAG_HIDDEN);
+  // The mirror strip is a touch-typing surface, never a nav target. With
+  // CAP_KEYPAD_NAV every show/hide would otherwise flip which top-layer child
+  // is the frontmost visible one (navTopFrontmostChild), re-signing the nav
+  // tree and forcing a focus-group rebuild on every OSK toggle.
+  lv_obj_add_flag(s_kb_mirror_root, NAV_SKIP_FLAG);
 
   lv_obj_t* hint = lv_label_create(s_kb_mirror_root);
   lv_label_set_text(hint, TR("Editing"));
@@ -15820,6 +15924,18 @@ static void settingsFieldFocusCb(lv_event_t* e) {
   if (code != LV_EVENT_FOCUSED && code != LV_EVENT_CLICKED) return;
   if (s_kb_dismiss_pending) return;
   if (!g_lv.keyboard) return;
+#if defined(HAS_ATTAKY_MESH_KEYBOARD) || (CAP_EXT_KEYBOARD && !CAP_KEYBOARD)
+  // Programmatic focus (the nav group auto-focusing the first field of a fresh
+  // page, e.g. the setup wizard's name step) must not summon the on-screen keys
+  // when no external keyboard is typing: on a board with both CAP_KEYPAD_NAV and
+  // an on-screen keyboard the OSK would pop on page entry, and every dismissal
+  // (hideKb -> nav tree re-sign -> rebuild -> refocus) pops it straight back —
+  // uncloseable. A real tap still opens the keys below (CLICKED passes, and a
+  // touch-driven FOCUSED carries a pointer indev); a present external keyboard
+  // still gets the bind armed here (suppressed, keys stay down) so D-pad nav +
+  // module typing keeps working.
+  if (code == LV_EVENT_FOCUSED && !lv_indev_get_act() && !externalKeyboardTyping()) return;
+#endif
   // Belt-and-suspenders: even CLICKED can fire at the tail end of a flick
   // if the touch happened to lift while still on the textarea. Same guard
   // used for contactSelectCb — if anything is currently being scrolled,
@@ -16659,9 +16775,17 @@ static void saveRadioParams(bool silent) {
   kbMirrorSyncToReal();
   float freq = 0.0f, bw = 0.0f, af = 0.0f;
   int sf = 0, cr = 0, tx = 0;
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  const NodePrefs* cur_prefs = the_mesh.getNodePrefs();
+  tx = s_atk_preset_tx != kAttakyNoPresetTx ? s_atk_preset_tx : cur_prefs ? cur_prefs->tx_power_dbm : LORA_TX_POWER;
+  s_atk_preset_tx = kAttakyNoPresetTx;
+  const bool tx_ok = true;
+#else
+  const bool tx_ok = parseIntField(g_set_modal.tx_ta, tx);
+#endif
   if (!parseFloatField(g_set_modal.freq_ta, freq) || !parseFloatField(g_set_modal.bw_ta, bw) ||
       !parseIntField(g_set_modal.sf_ta, sf) || !parseIntField(g_set_modal.cr_ta, cr) ||
-      !parseIntField(g_set_modal.tx_ta, tx) || !parseFloatField(g_set_modal.airtime_ta, af)) {
+      !tx_ok || !parseFloatField(g_set_modal.airtime_ta, af)) {
     if (!silent) g_lv.task->showAlert(TR("Invalid radio values"), 1200);
     return;
   }
@@ -19000,8 +19124,123 @@ static void knownRegionsOpenCb(lv_event_t* e) {
   openRegionsModal();
 }
 
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+// The region and power card. Each dropdown applies when an option is picked; picking
+// what is already set changes nothing.
+static bool s_atk_module_select = false;   // the list was built with a leading "Select"
+static bool s_atk_region_select = false;
+static int8_t s_atk_tx_drives[kAttakyMaxDrive - kAttakyMinDrive + 1];
+static int s_atk_tx_count = 0;
+
+static void attakyRegionLabel(int idx, char* out, size_t cap) {
+  snprintf(out, cap, "%s (%u dBm)", kAttakyRegions[idx].label, (unsigned)kAttakyRegions[idx].limit_dbm);
+}
+static bool attakyModuleUnconfirmed() {
+  return attakyCommModule() == ATTAKY_MODULE_LORA_GPS_1_9 && attakyPagerVariant() == ATTAKY_PAGER_UNCONFIRMED;
+}
+// Put the stored drive on the radio again after the module or the region changed.
+static void attakyReapplyTxPower() {
+  if (const NodePrefs* prefs = the_mesh.getNodePrefs()) radio_driver.setTxPower(prefs->tx_power_dbm);
+  refreshStatusLabels();
+}
+
+// Show what is set now: after a pick here, or a preset that brought its own region.
+static void attakySettingsRefresh() {
+  const NodePrefs* prefs = the_mesh.getNodePrefs();
+  if (!prefs || !g_set_modal.atk_region_dd || !lv_obj_is_valid(g_set_modal.atk_region_dd)) return;
+  if (g_set_modal.atk_module_dd)
+    lv_dropdown_set_selected(g_set_modal.atk_module_dd,
+                             attakyPagerVariant() - (s_atk_module_select || !attakyPagerVariant() ? 0 : 1));
+  const int region = attakyRegionIndex(attakyPowerRegion());
+  lv_dropdown_set_selected(g_set_modal.atk_region_dd, LV_MAX(0, region + (s_atk_region_select ? 1 : 0)));
+
+  lv_obj_t* dd = g_set_modal.atk_tx_dd;
+  const AttakyTxModule module = attakyTxModule();
+  const int now_dbm = attakyTxOutputDbm(prefs);
+  char opts[(sizeof s_atk_tx_drives) * 8];
+  size_t o = 0;
+  int sel = 0;
+  s_atk_tx_count = 0;
+  opts[0] = '\0';
+  for (int d = attakyMaxDrive(module, attakyPowerRegion()); d >= kAttakyMinDrive; --d) {
+    if (!attakyDriveListed(module, (int8_t)d)) continue;
+    const int dbm = attakyOutputDbm(module, d);
+    if (dbm == now_dbm) sel = s_atk_tx_count;
+    o += snprintf(opts + o, sizeof opts - o, "%s%d dBm", s_atk_tx_count ? "\n" : "", dbm);
+    s_atk_tx_drives[s_atk_tx_count++] = (int8_t)d;
+  }
+  lv_dropdown_set_options(dd, opts);
+  lv_dropdown_set_selected(dd, (uint16_t)sel);
+  if (attakyModuleUnconfirmed()) lv_obj_add_state(dd, LV_STATE_DISABLED);
+  else lv_obj_clear_state(dd, LV_STATE_DISABLED);
+}
+
+static void attakyModulePickCb(lv_event_t* e) {
+  const int v = (int)lv_dropdown_get_selected(lv_event_get_target(e)) + (s_atk_module_select ? 0 : 1);
+  if (v != ATTAKY_PAGER_UNCONFIRMED && v != attakyPagerVariant()) {
+    if (attakySetPagerVariant((uint8_t)v)) attakyReapplyTxPower();
+    else if (g_lv.task) g_lv.task->showAlert(TR("Could not save"), 1500);
+  }
+  attakySettingsRefresh();
+}
+static void attakyRegionPickCb(lv_event_t* e) {
+  const int i = (int)lv_dropdown_get_selected(lv_event_get_target(e)) - (s_atk_region_select ? 1 : 0);
+  if (i >= 0 && i < kAttakyRegionCount && kAttakyRegions[i].code != attakyPowerRegion()) {
+    const NodePrefs* prefs = the_mesh.getNodePrefs();
+    if (!attakySetPowerRegion(kAttakyRegions[i].code)) {
+      if (g_lv.task) g_lv.task->showAlert(TR("Could not save"), 1500);
+    } else {
+      attakyReapplyTxPower();
+      if (g_lv.task && prefs && !attakyRegionCovers(kAttakyRegions[i].code, prefs->freq))
+        g_lv.task->showAlert(TR("The frequency is outside this region"), 2200);
+    }
+  }
+  attakySettingsRefresh();
+}
+static void attakyTxPickCb(lv_event_t* e) {
+  NodePrefs* prefs = the_mesh.getNodePrefs();
+  const int i = lv_dropdown_get_selected(lv_event_get_target(e));
+  if (!prefs || i >= s_atk_tx_count) return;
+  if (attakyOutputDbm(attakyTxModule(), s_atk_tx_drives[i]) != attakyTxOutputDbm(prefs)) {
+    prefs->tx_power_dbm = s_atk_tx_drives[i];
+    the_mesh.savePrefs();
+    attakyReapplyTxPower();
+  }
+  attakySettingsRefresh();
+}
+
+static void buildAttakyPowerCard() {
+  lv_obj_t* c = setCard("Region & power");
+  g_set_modal.atk_module_dd = nullptr;
+  if (attakyCommModule() == ATTAKY_MODULE_LORA_GPS_1_9) {
+    s_atk_module_select = attakyPagerVariant() == ATTAKY_PAGER_UNCONFIRMED;
+    char opts[72];
+    snprintf(opts, sizeof opts, "%s%sPager (22 dBm)\nPager 1W (30 dBm)",
+             s_atk_module_select ? TR("Select") : "", s_atk_module_select ? "\n" : "");
+    g_set_modal.atk_module_dd = setDropdownRow(c, "Module", "The radio module fitted in this unit.",
+                                               opts, 0, attakyModulePickCb);
+  }
+  s_atk_region_select = attakyPowerRegion() == kAttakyRegionUnset;
+  char opts[kAttakyRegionCount * 32 + 24];
+  size_t o = s_atk_region_select ? snprintf(opts, sizeof opts, "%s", TR("Select")) : 0;
+  for (int i = 0; i < kAttakyRegionCount; ++i) {
+    char label[32];
+    attakyRegionLabel(i, label, sizeof label);
+    o += snprintf(opts + o, sizeof opts - o, "%s%s", o ? "\n" : "", label);
+  }
+  g_set_modal.atk_region_dd = setDropdownRow(c, "Region", "Where you use the device. It limits the output power.",
+                                             opts, 0, attakyRegionPickCb);
+  g_set_modal.atk_tx_dd = setDropdownRow(c, "TX power", "Output of the radio module, without the antenna.",
+                                         "", 0, attakyTxPickCb);
+  attakySettingsRefresh();
+}
+#endif
+
 static void buildRadioSettings() {
   NodePrefs* prefs = the_mesh.getNodePrefs();
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  buildAttakyPowerCard();
+#endif
 
   // The radio itself: a community preset, or the numbers by hand. Every field applies
   // the whole group when it loses focus (saveRadioParamsCb), quietly until it is valid.
@@ -19030,28 +19269,35 @@ static void buildRadioSettings() {
     g_set_modal.freq_ta = setField(r1, "Frequency (MHz)", "MHz", 15, setFieldW(2));
     g_set_modal.bw_ta   = setField(r1, "Bandwidth (kHz)", "kHz", 10, setFieldW(2));
     lv_obj_t* r2 = setFieldRow(c);
-    g_set_modal.sf_ta      = setField(r2, "SF", "SF", 2, setFieldW(4));
-    g_set_modal.cr_ta      = setField(r2, "CR", "CR", 2, setFieldW(4));
-#if defined(HAS_TDECK_PRO)
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    const int r2_fields = 3;            // the TX power has a dropdown of its own
+#else
+    const int r2_fields = 4;
+#endif
+    g_set_modal.sf_ta      = setField(r2, "SF", "SF", 2, setFieldW(r2_fields));
+    g_set_modal.cr_ta      = setField(r2, "CR", "CR", 2, setFieldW(r2_fields));
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    g_set_modal.tx_ta      = nullptr;
+#elif defined(HAS_TDECK_PRO)
     // A quarter of the 240 px panel: "TX dBm" wrapped to two lines there and pushed
     // its field below SF, CR and AF.
     g_set_modal.tx_ta      = setField(r2, "TX", "TX", 4, setFieldW(4));
 #else
     g_set_modal.tx_ta      = setField(r2, "TX dBm", "TX", 4, setFieldW(4));
 #endif
-    g_set_modal.airtime_ta = setField(r2, "AF", "AF", 6, setFieldW(4));
+    g_set_modal.airtime_ta = setField(r2, "AF", "AF", 6, setFieldW(r2_fields));
     if (prefs) {
       char buf[24];
       snprintf(buf, sizeof(buf), "%.3f", prefs->freq); lv_textarea_set_text(g_set_modal.freq_ta, buf);
       snprintf(buf, sizeof(buf), "%.1f", prefs->bw); lv_textarea_set_text(g_set_modal.bw_ta, buf);
       snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(prefs->sf)); lv_textarea_set_text(g_set_modal.sf_ta, buf);
       snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(prefs->cr)); lv_textarea_set_text(g_set_modal.cr_ta, buf);
-      snprintf(buf, sizeof(buf), "%d", static_cast<int>(prefs->tx_power_dbm)); lv_textarea_set_text(g_set_modal.tx_ta, buf);
+      snprintf(buf, sizeof(buf), "%d", static_cast<int>(prefs->tx_power_dbm)); if (g_set_modal.tx_ta) lv_textarea_set_text(g_set_modal.tx_ta, buf);
       snprintf(buf, sizeof(buf), "%.2f", prefs->airtime_factor); lv_textarea_set_text(g_set_modal.airtime_ta, buf);
     }
     lv_obj_t* const fields[] = { g_set_modal.freq_ta, g_set_modal.bw_ta, g_set_modal.sf_ta,
                                  g_set_modal.cr_ta, g_set_modal.tx_ta, g_set_modal.airtime_ta };
-    for (lv_obj_t* ta : fields) lv_obj_add_event_cb(ta, saveRadioParamsCb, LV_EVENT_DEFOCUSED, nullptr);
+    for (lv_obj_t* ta : fields) if (ta) lv_obj_add_event_cb(ta, saveRadioParamsCb, LV_EVENT_DEFOCUSED, nullptr);
     setNote(c, "SF is the spreading factor, CR the coding rate, AF the airtime factor. A field applies when you leave it.");
     g_set_modal.radio_duty_val = setInfoRow(c, "Max duty cycle", "");
     g_set_modal.radio_toa_val  = setInfoRow(c, "Time on air", "");
@@ -19628,7 +19874,9 @@ static void sysInfoTextRest(char* buf, size_t cap) {
                 (unsigned)(sketch_free / 1024u));
 
 #if CAP_MICROSD
-  {
+  if (!uiHwHasSdSlot()) {
+    p += snprintf(buf + p, cap - p, "microSD\n  not available on this hardware\n\n");
+  } else {
 #if CAP_SD
     // SPI-SD size + free. This existing FAT scan stays on the core-0 worker so
     // opening About cannot freeze the UI; SD_MMC builds remain fully passive.
@@ -19963,11 +20211,33 @@ static void sdRestoreRun() {
     return;
   }
 
+  // Mirror meshcomodMigrateSpiffsToSd()'s own first guard BEFORE any card
+  // mutation or latch arming: with no internal identity there is nothing to
+  // adopt, and the armed-then-refused latch would otherwise demote the next
+  // boot of an SD-born profile to SPIFFS with a re-minted identity.
+  if (!SPIFFS.exists("/identity/_main.id")) {
+    g_lv.task->showAlert(TR("Nothing to copy: no internal profile on this device"), 3000);
+    return;
+  }
+
   WdtHeavyGuard idle_wdt_guard;
 
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (g_full_data_on_sd && !s_v19_hist_gen_ok) {
+    g_lv.task->showAlert(TR("Copy blocked: SD card holds a different or unreadable profile"), 3600);
+    return;
+  }
+#endif
   // Land everything in RAM first. The history worker and queued A/B preference
   // snapshots must both be idle before the migration opens either filesystem.
   g_lv.task->persistHistoryNow();
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (!s_v19_persist_ok) {
+    g_sd_migration_blocked = true;
+    g_lv.task->showAlert(TR("Copy blocked: internal data is busy"), 2600);
+    return;
+  }
+#endif
   discoveredFlushNow();
   the_mesh.flushContactsIfDirty();
   the_mesh.persistSyncHistoryNow();
@@ -21759,6 +22029,11 @@ static void buildSoundPage() {
   }
 #endif
 #if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
+  if (!uiHwHasSound()) {
+    lv_obj_t* c = setCard("");
+    setNote(c, "This device has no speaker.", SET_TONE_INFO);
+    return;
+  }
   {
     lv_obj_t* c = setCard("Sound");
     setSwitchRow(c, "Sound", "Off silences everything below.", g_lv.task && !g_lv.task->isBuzzerQuiet(), toggleBuzzerCb);
@@ -21959,7 +22234,7 @@ static void buildGeneralPage() {
                  tries, 6, sel, histSyncPickCb);
   }
 #if CAP_SD || defined(TLORA_PAGER)
-  {
+  if (uiHwHasSdSlot()) {
     // Everything (identity, settings, contacts, channels) on the card under /meshcomod
     // instead of internal flash. Read at boot, so it applies after a restart.
     lv_obj_t* c = setCard("Storage");
@@ -30818,6 +31093,10 @@ static inline SPIClass* sdSharedSPI() { return tloraPagerSharedSPI(); }
 static inline SPIClass* sdSharedSPI() { return heltecV4R8SharedSPI(); }   // V4-R8: micro-SD shares the TFT FSPI bus (CS=3)
 #elif defined(HAS_THINKNODE_M9)
 static inline SPIClass* sdSharedSPI() { return m9SharedSPI(); }
+#elif defined(HAS_ATTAKY_MESH_V19_SD)
+// microSD shares the LoRa SPI bus (CS=39). A unit without the slot (1.0 module)
+// gets no bus, so every runtime mount/probe/format path gives up at once.
+static inline SPIClass* sdSharedSPI() { return uiHwHasSdSlot() ? attakyMeshSeriesSharedSPI() : nullptr; }
 #else
 static inline SPIClass* sdSharedSPI() { return tdeckSharedSPI(); }
 #endif
@@ -31122,7 +31401,7 @@ static void fmHideFormatOverlay() {
 //     retries the mount, and the alert it raises on failure points at the host.
 // Formatting a card on a computer is a 30-second task with no such risk. Revisit
 // only with a Pager in hand and a card that is safe to lose.
-#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8)   // SD format helpers resume (Arduino SD targets)
+#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)   // SD format helpers resume (Arduino SD targets)
 // Confirm callback: paint the formatting notice, then defer the (blocking)
 // f_mkfs to UITask::loop so the notice is on-screen before the loop freezes.
 static void fmSdDoFormat() {
@@ -32616,7 +32895,7 @@ static void fmShowRoots() {
   fmStyleRow(b, COLOR_TEXT);
   lv_obj_add_event_cb(b, fmInternalClickCb, LV_EVENT_CLICKED, nullptr);
 
-#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8)  // microSD row (Arduino SD targets)
+#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)  // microSD row (Arduino SD targets)
   // Probe the SD only when not in a mount-backoff window, so a persistently
   // unmountable card doesn't re-grind the full retry ladder on every render of
   // this page. Tapping the row below (fmSdMountOrFormatCb) bypasses the gate.
@@ -32628,7 +32907,7 @@ static void fmShowRoots() {
     fmStyleRow(sd, COLOR_TEXT);
     lv_obj_add_event_cb(sd, fmSdClickCb, LV_EVENT_SHORT_CLICKED, nullptr);   // tap = open
     lv_obj_add_event_cb(sd, fmSdLongPressFormatCb, LV_EVENT_LONG_PRESSED, nullptr);  // hold = format
-  } else {
+  } else if (uiHwHasSdSlot()) {
     lv_obj_t* sd = lv_list_add_btn(s_fm_list, LV_SYMBOL_SD_CARD, "SD card   (tap to mount/format)");
     fmStyleRow(sd, COLOR_SUB);
     lv_obj_add_event_cb(sd, fmSdMountOrFormatCb, LV_EVENT_CLICKED, nullptr);
@@ -44936,7 +45215,8 @@ static void openMapOptionControls(MapOptionsView view) {
 
   if (view != MapOptionsView::Visibility) {
 #if CAP_MICROSD
-    mk_toggle(TR("Tiles from SD card"), s_tiles_from_sd, mapOptTilesSdCb);
+    if (uiHwHasSdSlot())
+      mk_toggle(TR("Tiles from SD card"), s_tiles_from_sd, mapOptTilesSdCb);
 #if CAP_MAP_PMTILES
     if (s_tiles_from_sd) {
       char cap[TOUCH_MAP_PMTILES_MAXLEN + 48];
@@ -47978,9 +48258,11 @@ static void buildAboutSettings() {
                    touchPrefsGetBetaUpdates(), betaUpdatesToggleCb);
 #if CAP_SD && CAP_OTA
       // The Launcher's update path: the latest bin of the channel into /BINS on the card.
-      setActionRow(c, LV_SYMBOL_SD_CARD, "Save update bin to SD", nullptr, sdFwSaveToSdCb);
-      s_sdfw_status_lbl = setNote(c, "");
-      lv_label_set_text(s_sdfw_status_lbl, SDFW_HINT_TEXT);
+      if (uiHwHasSdSlot()) {
+        setActionRow(c, LV_SYMBOL_SD_CARD, "Save update bin to SD", nullptr, sdFwSaveToSdCb);
+        s_sdfw_status_lbl = setNote(c, "");
+        lv_label_set_text(s_sdfw_status_lbl, SDFW_HINT_TEXT);
+      }
 #endif
     }
 #endif
@@ -59158,6 +59440,9 @@ static bool m9DismissShortcutPopups() {
 // Center returns there.
 static void bleKbdBack() {
   if (s_setup_root) {
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    if (attakySetupBack()) return;
+#endif
     if (s_setup_step > 0) setupShowStep(s_setup_step - 1);   // the wizard's own Back
   }
   else if (navOpenDropdown())                    navPushTap(LV_KEY_ESC);
@@ -62021,7 +62306,11 @@ static void refreshSettingsSectionSubtitles() {
   if (g_set_sec_sub[SEC_RADIO] && prefs) {
     lv_label_set_text_fmt(g_set_sec_sub[SEC_RADIO], TR("%.3f MHz · SF%u · TX %+ddBm"),
                           static_cast<double>(prefs->freq), static_cast<unsigned>(prefs->sf),
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+                          attakyTxOutputDbm(prefs));
+#else
                           static_cast<int>(prefs->tx_power_dbm));
+#endif
   } else if (g_set_sec_sub[SEC_RADIO]) {
     lv_label_set_text(g_set_sec_sub[SEC_RADIO], "—");
   }
@@ -62404,6 +62693,9 @@ static void powerOffNow() {
 #if defined(ESP32)
   WdtHeavyGuard idle_wdt_guard;
   LoopWdtGuard loop_wdt_guard;
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  const bool motor_parked = attakyHapticStop();   // nothing polls the pulse from here on, and the expander outlives deep sleep
+#endif
   if (g_lv.task) {
     g_lv.task->persistHistoryNow();        // flush chat before we go down
     discoveredFlushNow();                  // and the Discovered ring
@@ -62438,6 +62730,9 @@ static void powerOffNow() {
   display.serviceRefresh(true);   // this path never returns to the deferred e-paper service tick
 #endif
   delay(900);
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  for (int i = 0; !motor_parked && i < 10 && !attakyHapticStop(); i++) delay(100);
+#endif
 #if defined(TLORA_PAGER)
   // "Power off" on USB is deep sleep on the Pager (on battery it is ship mode,
   // further down, with deep sleep as the fallback), so its XL9555 (and SD_EN)
@@ -63642,7 +63937,7 @@ static void openControlCenter() {
   if (ccKbLightShown()) chip_count++;
 #endif
 #if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
-  chip_count++;
+  if (uiHwHasSound()) chip_count++;
 #endif
   chip_count++;   // Do Not Disturb (all boards)
 #if CAP_ANTENNA_SELECT
@@ -63720,9 +64015,11 @@ static void openControlCenter() {
 #endif
 #if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
   // Sound on/off — the notification-tone mute (T-Deck I2S speaker / Heltec V4 piezo / Tanmatsu ES8156).
-  const bool sound_on = g_lv.task && !g_lv.task->isBuzzerQuiet();
-  ccToggle(row, sound_on ? UI_ICON_BELL : UI_ICON_BELL_OFF, TR("Sound"), sound_on, ccSoundCb, tw, th,
-           CAT_SOUND, nullptr, CC_NAV_SOUND);
+  if (uiHwHasSound()) {
+    const bool sound_on = g_lv.task && !g_lv.task->isBuzzerQuiet();
+    ccToggle(row, sound_on ? UI_ICON_BELL : UI_ICON_BELL_OFF, TR("Sound"), sound_on, ccSoundCb, tw, th,
+             CAT_SOUND, nullptr, CC_NAV_SOUND);
+  }
 #endif
   // Do Not Disturb (the scheduled-silence feature) — the crescent moon everyone knows as DND,
   // matching the status-bar glyph that appears while the window is live. The chip's own fill
@@ -64167,7 +64464,7 @@ static void luaStoreParseCatalog() {
 static bool luaStoreBoardMeets(const char* req) {
   if (!req || !req[0]) return true;
   if (!strcmp(req, "sdk_ext")) return CAP_LUA_SDK_EXT != 0;
-  if (!strcmp(req, "sd"))      return CAP_SD != 0;
+  if (!strcmp(req, "sd"))      return CAP_SD != 0 && uiHwHasSdSlot();
   if (!strcmp(req, "audio"))   return CAP_LUA_AUDIO != 0;   // a speaker that plays files (Music)
   if (!strcmp(req, "https"))   return CAP_LUA_HTTPS != 0;   // wada.net.request to an https:// API
   return true;
@@ -67129,6 +67426,7 @@ static void statusBarReaderBackCb(lv_event_t* e) {
 // of the RGB565 framebuffer (LV_COLOR_16_SWAP is 0). Saved to /screenshots.
 static void takeScreenshotToSd() {
 #if CAP_SD || defined(TLORA_PAGER) || defined(HAS_WIO_TRACKER_L2)
+  if (!uiHwHasSdSlot()) return;   // no card slot on this unit: the gesture does nothing, as before
   auto toast = [&](const char* m){ if (g_lv.task) g_lv.task->showAlert(m, 1800); };
 #if defined(HAS_WIO_TRACKER_L2)
   fs::FS& screenshotFs = SD_MMC;
@@ -72022,7 +72320,7 @@ static bool hwToggleAvail(uint8_t id) {
     case HWT_GPS:     return CAP_GPS != 0;
     case HWT_DND:     return true;
 #if defined(HAS_UI_SOUND) || defined(HAS_TANMATSU)
-    case HWT_SOUND:   return true;
+    case HWT_SOUND:   return uiHwHasSound();
 #endif
 #if CAP_KEYBOARD
     case HWT_KBLIGHT: return true;
@@ -74623,6 +74921,61 @@ static void setupRegionNextCb(lv_event_t* e) {
   setupShowStep(3);
 }
 
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+static bool attakySetupAsksModule() {
+  return attakyCommModule() == ATTAKY_MODULE_LORA_GPS_1_9 && (s_atk_setup_all || attakyModuleUnconfirmed());
+}
+static bool attakySetupAsksRegion() {
+  return s_atk_setup_all || attakyPowerRegion() == kAttakyRegionUnset;
+}
+// After these pages: the welcome page, or straight out on a unit already set up.
+static void attakySetupContinue() {
+  s_setup_region_sel = -1;   // the preset page keeps its own choice here
+  if (s_atk_setup_only) setupWizardClose();
+  else setupShowStep(0);
+}
+static void attakySetupModuleCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  const uint8_t v = (uint8_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target(e));
+  if (v != attakyPagerVariant()) {
+    if (attakySetPagerVariant(v)) attakyReapplyTxPower();
+    else if (g_lv.task) g_lv.task->showAlert(TR("Could not save"), 1500);   // asked again at the next start
+  }
+  if (attakySetupAsksRegion()) setupShowStep(kAtkStepRegion);
+  else attakySetupContinue();
+}
+static bool attakySetupBack() {
+  if (s_setup_step >= 0) return false;
+  if (s_setup_step == kAtkStepRegion && s_atk_module_page) setupShowStep(kAtkStepModule);
+  return true;
+}
+static void attakySetupRegionBackCb(lv_event_t* e) {
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED) attakySetupBack();
+}
+static void attakySetupRegionNextCb(lv_event_t* e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  if (s_setup_region_sel < 0 || s_setup_region_sel >= kAttakyRegionCount) {
+    if (g_lv.task) g_lv.task->showAlert(TR("Choose your region"), 1200);
+    return;
+  }
+  const uint8_t code = kAttakyRegions[s_setup_region_sel].code;
+  if (code != attakyPowerRegion()) {
+    if (attakySetPowerRegion(code)) attakyReapplyTxPower();
+    else if (g_lv.task) g_lv.task->showAlert(TR("Could not save"), 1500);
+  }
+  attakySetupContinue();
+}
+// Presets offered for the chosen region: its own, else those whose frequency it allows.
+static bool attakyPresetOffered(int idx) {
+  const uint8_t region = attakyPowerRegion();
+  if (region == kAttakyRegionUnset) return true;
+  for (size_t i = 0; i < k_mesh_radio_preset_count; ++i)
+    if (attakyPresetRegion(k_mesh_radio_presets[i].label, k_mesh_radio_presets[i].freq_mhz) == region)
+      return attakyPresetRegion(k_mesh_radio_presets[idx].label, k_mesh_radio_presets[idx].freq_mhz) == region;
+  return attakyRegionCovers(region, k_mesh_radio_presets[idx].freq_mhz);
+}
+#endif
+
 static void setupFinishCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
   kbMirrorSyncToReal();
@@ -74719,7 +75072,12 @@ static void setupFillRegionList() {
   if (!s_setup_region_list) return;
   lv_obj_clean(s_setup_region_list);
   const lv_coord_t rw = lv_disp_get_hor_res(nullptr) - 24 - 12;   // list width minus pad/scrollbar
-  for (int i = 0; i < (int)k_mesh_radio_preset_count; ++i) {
+  int count = (int)k_mesh_radio_preset_count;
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  const bool regions = s_setup_step == kAtkStepRegion;   // same list, other rows
+  if (regions) count = kAttakyRegionCount;
+#endif
+  for (int i = 0; i < count; ++i) {
     lv_obj_t* r = lv_btn_create(s_setup_region_list);
     lv_obj_set_size(r, rw, 34);
     styleButton(r);
@@ -74736,7 +75094,18 @@ static void setupFillRegionList() {
 #endif
     lv_obj_add_event_cb(r, setupRegionRowCb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
     lv_obj_t* l = lv_label_create(r);
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    if (regions) {
+      char label[32];
+      attakyRegionLabel(i, label, sizeof label);
+      lv_label_set_text(l, label);
+    } else {
+      lv_label_set_text(l, k_mesh_radio_presets[i].label);
+      if (!attakyPresetOffered(i)) lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);   // rows keep their index
+    }
+#else
     lv_label_set_text(l, k_mesh_radio_presets[i].label);
+#endif
     lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
     lv_obj_set_width(l, rw - 16);
     lv_obj_set_style_text_font(l, &g_font_14, LV_PART_MAIN);
@@ -74744,6 +75113,17 @@ static void setupFillRegionList() {
   }
 }
 
+static lv_obj_t* setupListCreate(lv_coord_t y, lv_coord_t h) {
+  lv_obj_t* list = lv_obj_create(s_setup_root);
+  lv_obj_remove_style_all(list);
+  lv_obj_set_size(list, lv_disp_get_hor_res(nullptr) - 24, h);
+  lv_obj_set_pos(list, 12, y);
+  lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(list, 4, LV_PART_MAIN);
+  lv_obj_set_scroll_dir(list, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+  return list;
+}
 
 static void setupShowStep(int step) {
   if (!s_setup_root) return;
@@ -74773,6 +75153,38 @@ static void setupShowStep(int step) {
   const lv_coord_t sh = lv_disp_get_ver_res(nullptr);
   const lv_coord_t btn_y = sh - kSetupBtnH - 10;
 
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  if (step == kAtkStepModule) {
+    s_atk_module_page = true;
+    int y = setupHeader(TR("Which module is fitted?"),
+                        TR("The device found a Pager module but cannot tell which one. You can change this later in Settings."),
+                        nullptr) + 12;
+    for (const uint8_t v : { ATTAKY_PAGER_22DBM, ATTAKY_PAGER_1W }) {
+      lv_obj_t* b = setupBtn(v == ATTAKY_PAGER_1W ? "Pager 1W (30 dBm)" : "Pager (22 dBm)", attakySetupModuleCb,
+                             attakyPagerVariant() == v, 12, y, sw - 24);
+      lv_obj_set_user_data(b, (void*)(uintptr_t)v);
+      y += kSetupBtnH + 10;
+    }
+    return;
+  }
+  if (step == kAtkStepRegion) {
+    int y = setupHeader(TR("Choose your region"), TR("Where you use the device. It limits the output power."), nullptr);
+    s_setup_region_list = setupListCreate(y + 6, btn_y - (y + 6) - 8);
+    s_setup_region_sel = attakyRegionIndex(attakyPowerRegion());
+    if (s_setup_region_sel < 0) {   // suggest the region of the preset this unit already uses
+      const int preset = displayedMeshRadioPreset(the_mesh.getNodePrefs());
+      if (preset >= 0)
+        s_setup_region_sel = attakyRegionIndex(attakyPresetRegion(k_mesh_radio_presets[preset].label,
+                                                                  k_mesh_radio_presets[preset].freq_mhz));
+    }
+    setupFillRegionList();
+    if (s_setup_region_sel >= 0)
+      lv_obj_scroll_to_view(lv_obj_get_child(s_setup_region_list, s_setup_region_sel), LV_ANIM_OFF);
+    if (s_atk_module_page) setupBtn(TR("Back"), attakySetupRegionBackCb, false, 12, btn_y, 72);
+    s_setup_region_next_btn = setupBtn(TR("Next"), attakySetupRegionNextCb, true, sw - 12 - 120, btn_y, 120);
+    return;
+  }
+#endif
   if (step == 0) {
     const int header_bottom = setupHeader(TR("Welcome to WADAMESH"), nullptr, nullptr);
     lv_obj_t* m = lv_label_create(s_setup_root);
@@ -74818,17 +75230,30 @@ static void setupShowStep(int step) {
     setupBtn(TR("Back"), setupBackCb, false, 12, btn_y, 72);
     setupBtn(TR("Next"), setupNameNextCb, true, sw - 12 - 120, btn_y, 120);
   } else if (step == 2) {
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    // The region is known by now; this page is about the mesh's radio settings.
+    int y = setupHeader(TR("Community preset"), TR("Every node you talk to must match. You can change this later in Settings."), TR("Step 2 of 3"));
+#else
     int y = setupHeader(TR("Choose your region"), TR("Every node you talk to must match. You can change this later in Settings."), TR("Step 2 of 3"));
-    s_setup_region_list = lv_obj_create(s_setup_root);
-    lv_obj_remove_style_all(s_setup_region_list);
-    lv_obj_set_size(s_setup_region_list, sw - 24, btn_y - (y + 6) - 8);
-    lv_obj_set_pos(s_setup_region_list, 12, y + 6);
-    lv_obj_set_flex_flow(s_setup_region_list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(s_setup_region_list, 4, LV_PART_MAIN);
-    lv_obj_set_scroll_dir(s_setup_region_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_setup_region_list, LV_SCROLLBAR_MODE_AUTO);
+#endif
+    s_setup_region_list = setupListCreate(y + 6, btn_y - (y + 6) - 8);
     if (s_setup_region_sel < 0) s_setup_region_sel = findMatchingMeshRadioPreset(the_mesh.getNodePrefs());
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    if (s_setup_region_sel >= 0 && !attakyPresetOffered(s_setup_region_sel)) s_setup_region_sel = -1;
+#endif
     setupFillRegionList();
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+    bool any = false;
+    for (int i = 0; i < (int)k_mesh_radio_preset_count; ++i) any |= attakyPresetOffered(i);
+    if (!any) {
+      lv_obj_t* none = lv_label_create(s_setup_region_list);
+      lv_label_set_long_mode(none, LV_LABEL_LONG_WRAP);
+      lv_obj_set_width(none, sw - 36);
+      lv_label_set_text(none, TR("There is no community preset for this region. Set the frequency your local mesh uses in Settings, Radio & mesh."));
+      lv_obj_set_style_text_font(none, &g_font_14, LV_PART_MAIN);
+      lv_obj_set_style_text_color(none, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+    }
+#endif
     setupBtn(TR("Back"), setupBackCb, false, 12, btn_y, 72);
     s_setup_region_next_btn = setupBtn(TR("Next"), setupRegionNextCb, true, sw - 12 - 120, btn_y, 120);
   } else {
@@ -74889,6 +75314,12 @@ static void setupWizardOpen() {
   lv_obj_set_style_pad_all(s_setup_root, 0, LV_PART_MAIN);
   lv_obj_clear_flag(s_setup_root, LV_OBJ_FLAG_SCROLLABLE);
   s_setup_region_sel = -1;
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  s_atk_module_page = false;
+  if (attakySetupAsksModule()) setupShowStep(kAtkStepModule);
+  else if (attakySetupAsksRegion()) setupShowStep(kAtkStepRegion);
+  else
+#endif
   setupShowStep(0);
   lv_obj_move_foreground(s_setup_root);
 }
@@ -74910,6 +75341,14 @@ static void setupWizardMaybeOpen() {
 #if defined(ESP32)
   if (g_sd_fallback_boot) return;   // not a new device: sdFallbackNotice() runs once Home is built
 #endif
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  s_atk_setup_all = false;
+  s_atk_setup_only = touchPrefsGetSetupDone();
+  if (s_atk_setup_only) {
+    if (attakySetupAsksModule() || attakySetupAsksRegion()) setupWizardOpen();
+    return;
+  }
+#endif
   if (touchPrefsGetSetupDone()) return;
   // Bluetooth stays as it booted (on by default), like stock MeshCore: a fresh
   // install that forced it off was invisible to the phone app (#416). Step 3's
@@ -74924,6 +75363,10 @@ static void setupRerunCb(lv_event_t* e) {
   if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
 #if defined(ESP32)
   s_setup_ble_touched = false;   // a rerun shows Bluetooth as it is
+#endif
+#if defined(ATTAKY_MESH_SERIES_RUNTIME_MODULE)
+  s_atk_setup_all = true;
+  s_atk_setup_only = false;
 #endif
   setupWizardOpen();
 }
@@ -78672,6 +79115,10 @@ static void buildUiTree() {
   lv_obj_align(g_lv.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
 #endif
   lv_obj_add_flag(g_lv.keyboard, LV_OBJ_FLAG_HIDDEN);
+  // Same NAV_SKIP treatment as the mirror strip: the on-screen keys are touch
+  // targets, not focus stops — and letting the nav collector see them flips
+  // the nav tree signature on every show/hide (rebuild churn while typing).
+  lv_obj_add_flag(g_lv.keyboard, NAV_SKIP_FLAG);
 #if defined(HELTEC_V4_EXPANSION_IO_PIN) && !defined(HELTEC_LORA_V4_R8)
   // Magnify the selected key above the finger before release. The compact V4
   // maps mark character keys as POPOVER-capable; LVGL leaves the feature off
@@ -80083,6 +80530,9 @@ void UITask::flushHistoryIfDue(unsigned long now) {
       showAlert(msg, 3200);
     }
   }
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (!s_v19_hist_gen_ok) return;   // no valid boot generation: never overwrite or purge the store
+#endif
   // Thread metadata (~4 KB) flushes on a short delay; the message ring
   // (scales with MAX_UI_MESSAGES) flushes lazily to reduce flash write pressure.
   if (_threads_dirty && now >= _next_threads_flush_ms) {
@@ -80200,16 +80650,34 @@ static char    s_ui_data_root[16] = "";
 #if defined(HAS_WIO_TRACKER_L2)
 extern bool g_full_data_on_sd;   // boot adopted the SD_MMC profile
 #endif
-#if defined(TLORA_PAGER)
+#if defined(TLORA_PAGER) || defined(HAS_ATTAKY_MESH_V19_SD)
 static bool    s_ui_data_boot_finalized = false;
 #endif
 // History stays on the filesystem selected during UITask::begin() for the
 // whole boot. Switching a live ring from SPIFFS to a newly inserted card can
 // purge history that was never loaded into RAM; switching a 5000-record SD ring
 // to SPIFFS can fill the small internal partition.
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+// Real card I/O (write, read back, remove): sdAdoptLiveMount() only trusts the
+// cached cardType(), which stays valid after the card is pulled.
+static bool v19SdIoProbe() {
+  static const char* kProbe = "/meshcomod/.io_probe";
+  SD.mkdir("/meshcomod");
+  File w = SD.open(kProbe, FILE_WRITE);
+  if (!w) return false;
+  const bool wrote = w.write((uint8_t)'x') == 1;
+  w.close();
+  bool read_back = false;
+  if (wrote) {
+    File r = SD.open(kProbe, FILE_READ);
+    if (r) { read_back = r.read() == 'x'; r.close(); }
+  }
+  return SD.remove(kProbe) && read_back;
+}
+#endif
 static bool uiDataFsReady() {
   if (s_ui_data_fs != nullptr) return true;   // cache SUCCESS only — a failed resolve MUST stay retryable
-#if defined(TLORA_PAGER)
+#if defined(TLORA_PAGER) || defined(HAS_ATTAKY_MESH_V19_SD)
   if (s_ui_data_boot_finalized) {
     // A boot-adopted card owns the active identity/profile. Never fall back to
     // another profile's internal history if that card becomes unavailable. If
@@ -80306,8 +80774,8 @@ static bool uiDataFsReady() {
     return true;
   }
   if (SPIFFS.begin(false)) { s_ui_data_fs = &SPIFFS; s_ui_data_root[0] = '\0'; return true; }
-#elif defined(HELTEC_LORA_V4_R8)
-  // R8 (Expansion Kit V2, REMOVABLE card): follow the boot adoption decision,
+#elif defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)
+  // R8 / Attaky v1.9 (REMOVABLE card): follow the boot adoption decision,
   // never bare card presence — mirrors the pager's profile-keyed shape. When
   // the boot store adopted the card (g_full_data_on_sd: identity/prefs/
   // contacts live there), chat history + battery log + Lua app files follow;
@@ -80316,6 +80784,9 @@ static bool uiDataFsReady() {
   // card — Settings > Storage > "Copy internal data to SD" refreshes it.
   if (g_full_data_on_sd) {
     if (!(sdAdoptLiveMount() || fmSdTryMount())) return false;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+    if (!v19SdIoProbe()) return false;
+#endif
     SD.mkdir("/meshcomod");
     s_ui_data_fs = &SD;
     strncpy(s_ui_data_root, "/meshcomod", sizeof s_ui_data_root - 1);
@@ -80388,8 +80859,12 @@ const lv_font_t* luaHostBoldFontForSize(int size_class) {
 // honours the user's sound setting rather than overriding it. Returns whether a
 // sound was actually produced: boards without a sounder, and a muted device,
 // both report false so an app can show something instead.
+// Runtime card-slot answer for wada.sys.caps(): CAP_SD alone is not enough on a
+// one-firmware board whose module may have no slot.
+bool luaHostHasSdSlot() { return CAP_SD && uiHwHasSdSlot(); }
+
 bool luaHostBeep() {
-  if (!g_lv.task || g_lv.task->isBuzzerQuiet()) return false;
+  if (!g_lv.task || g_lv.task->isBuzzerQuiet() || !uiHwHasSound()) return false;
   uiPlaySlot(TOUCH_SND_MSG);
   return true;
 }
@@ -81988,6 +82463,11 @@ bool luaHostI2cReserved(uint8_t a) {
     0x5A,               // DRV2605 haptics
     0x28,               // BHI260 sensor hub (runs uploaded firmware)
     0x3C, 0x3D,         // OLED displays
+#if defined(ATTAKY_MESH_SERIES)
+    0x59,               // core AW9523: buttons, touch reset, vibration motor
+    0x5B,               // keyboard AW9523 (0x5A above is its other half)
+    0x36, 0x44,         // MAX17048 / INA219 battery monitors (INA226 is 0x40)
+#endif
   };
   if (a < 0x08 || a > 0x77) return true;          // reserved by the I2C spec
   if (a >= 0x20 && a <= 0x27) return true;        // IO expanders (XL9535, TCA9535, PCA9557)
@@ -82232,6 +82712,58 @@ static bool uiDataFsIsSdCard() {
   return false;
 #endif
 }
+// ---- Boot-load presence snapshot (internal SPIFFS only) ----
+// On SPIFFS every lookup of a name that does NOT exist scans the whole 3.4 MB
+// partition (0.15-0.6 s). The boot-time history load probes up to a dozen such
+// names (tmp sweeps, older-format readers) on every boot of a device whose
+// history is still empty, which cost ~2 s. loadHistoryFromStorage() lists the
+// root once (about the cost of one miss) and, for its own duration and its own
+// task only, the helpers below answer "absent" from that list. Writes, renames
+// and removes made through the helpers keep the list current. Never used for
+// an SD card (cheap misses, and a card can change underneath).
+static std::vector<String>* s_ui_presence = nullptr;
+static TaskHandle_t         s_ui_presence_task = nullptr;
+static bool uiPresenceActive() {
+  return s_ui_presence && xTaskGetCurrentTaskHandle() == s_ui_presence_task;
+}
+static int uiPresenceFind(const char* name) {
+  for (size_t i = 0; i < s_ui_presence->size(); ++i)
+    if ((*s_ui_presence)[i] == name) return (int)i;
+  return -1;
+}
+static bool uiPresenceKnownAbsent(const char* name) {
+  return uiPresenceActive() && uiPresenceFind(name) < 0;
+}
+static void uiPresenceNoteWrite(const char* name) {
+  if (uiPresenceActive() && uiPresenceFind(name) < 0) s_ui_presence->push_back(String(name));
+}
+static void uiPresenceNoteRemove(const char* name) {
+  if (!uiPresenceActive()) return;
+  const int i = uiPresenceFind(name);
+  if (i >= 0) s_ui_presence->erase(s_ui_presence->begin() + i);
+}
+// RAII: active only while the boot history load runs.
+struct UiPresenceScope {
+  std::vector<String> names;
+  bool on = false;
+  UiPresenceScope() {
+    if (!uiDataFsReady() || s_ui_data_fs != (fs::FS*)&SPIFFS || s_ui_data_root[0]) return;
+    File dir = s_ui_data_fs->open("/");
+    if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
+    for (;;) {
+      String path = dir.getNextFileName();
+      if (path.length() == 0) break;
+      names.push_back(path);
+    }
+    dir.close();
+    s_ui_presence = &names;
+    s_ui_presence_task = xTaskGetCurrentTaskHandle();
+    on = true;
+  }
+  ~UiPresenceScope() {
+    if (on) { s_ui_presence = nullptr; s_ui_presence_task = nullptr; }
+  }
+};
 static File uiDataOpen(const char* name, const char* mode) {
 #if defined(TDP4_POKE_TRACE)
   // #167 hunt: every ui-data open with its issuing core. Writes ([SDW]) were all correctly on
@@ -82241,6 +82773,9 @@ static File uiDataOpen(const char* name, const char* mode) {
   else                        printf("[SDR] %lu core%d uiData r %s\n", (unsigned long)millis(), xPortGetCoreID(), name);
 #endif
   if (!uiDataFsReady()) return File();
+  const bool reading = !mode || mode[0] == 'r';
+  if (reading && uiPresenceKnownAbsent(name)) return File();
+  if (!reading) uiPresenceNoteWrite(name);
   char p[80]; snprintf(p, sizeof p, "%s%s", s_ui_data_root, name);
   File f = s_ui_data_fs->open(p, mode);
 #if CAP_SD || defined(TLORA_PAGER)
@@ -82256,8 +82791,27 @@ static File uiDataOpen(const char* name, const char* mode) {
 // reader on every boot. The next save rewrites it clean.
 static void uiDataRemove(const char* name) {
   if (!uiDataFsReady()) return;
+  if (uiPresenceKnownAbsent(name)) return;
   char p[80]; snprintf(p, sizeof p, "%s%s", s_ui_data_root, name);
   s_ui_data_fs->remove(p);
+  uiPresenceNoteRemove(name);
+}
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+// A failed open/read on SD may be a pulled card, not a corrupt file: probe the
+// card first; on failure mark the boot load untrusted and touch nothing.
+static bool v19HistIoBad() {
+  if (s_v19_hist_load_io_failed) return true;   // sticky: never re-trust after a failed probe
+  if (s_ui_data_fs != &SD || v19SdIoProbe()) return false;
+  s_v19_hist_load_io_failed = true;
+  return true;
+}
+#endif
+// Quarantine after a failed load; on v19 only when the card itself is healthy.
+static void uiDataQuarantine(const char* name) {
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (v19HistIoBad()) return;
+#endif
+  uiDataRemove(name);
 }
 // Atomically replace a ui-data file (write tmp, then rename) so a panic mid-write
 // cannot leave a truncated header that quarantines the whole chat on next boot.
@@ -82266,8 +82820,11 @@ static bool uiDataReplaceFile(const char* final_name, const char* tmp_name) {
   char fin[80], tmp[80];
   snprintf(fin, sizeof fin, "%s%s", s_ui_data_root, final_name);
   snprintf(tmp, sizeof tmp, "%s%s", s_ui_data_root, tmp_name);
-  s_ui_data_fs->remove(fin);
-  return s_ui_data_fs->rename(tmp, fin);
+  if (!uiPresenceKnownAbsent(final_name)) s_ui_data_fs->remove(fin);
+  uiPresenceNoteWrite(final_name);   // before the rename: never under-report
+  const bool ok = s_ui_data_fs->rename(tmp, fin);
+  if (ok) uiPresenceNoteRemove(tmp_name);
+  return ok;
 }
 
 // Shared helper: read one on-disk record into a zero-initialized current-layout
@@ -82290,11 +82847,11 @@ bool UITask::loadThreadsFromStorage() {
   if (f.readBytes(reinterpret_cast<char*>(&hdr), sizeof(hdr)) != static_cast<int>(sizeof(hdr)) ||
       hdr.magic != k_ui_threads_magic ||
       hdr.version < k_ui_history_min_version || hdr.version > k_ui_history_version) {
-    f.close(); uiDataRemove(k_ui_threads_path); return false;   // corrupt header — quarantine so it can't wedge every boot
+    f.close(); uiDataQuarantine(k_ui_threads_path); return false;   // corrupt header — quarantine so it can't wedge every boot
   }
   const size_t disk_sz =
       (hdr.version >= 5 && hdr.thread_rec_size) ? hdr.thread_rec_size : sizeof(UiHistoryThread);
-  if (disk_sz == 0 || disk_sz > 4096) { f.close(); uiDataRemove(k_ui_threads_path); return false; }
+  if (disk_sz == 0 || disk_sz > 4096) { f.close(); uiDataQuarantine(k_ui_threads_path); return false; }
   // Restore the companion message counter carried here for the segmented msgs
   // store (older writers left it 0; the msgs-file loaders overwrite it anyway
   // when they run, and the mesh re-asserts it with every message).
@@ -82302,7 +82859,7 @@ bool UITask::loadThreadsFromStorage() {
 
   UiHistoryThread t{};
   for (int i = 0; i < MAX_UI_THREADS; ++i) {
-    if (!readHistoryRec(f, &t, sizeof(t), disk_sz)) { f.close(); uiDataRemove(k_ui_threads_path); return false; }   // truncated/corrupt record
+    if (!readHistoryRec(f, &t, sizeof(t), disk_sz)) { f.close(); uiDataQuarantine(k_ui_threads_path); return false; }   // truncated/corrupt record
     _ui_threads[i].used              = t.used != 0;
     _ui_threads[i].channel           = t.channel != 0;
     _ui_threads[i].unread            = t.unread;
@@ -82339,11 +82896,11 @@ bool UITask::loadMsgsFromStorage() {
   if (f.readBytes(reinterpret_cast<char*>(&hdr), sizeof(hdr)) != static_cast<int>(sizeof(hdr)) ||
       hdr.magic != k_ui_msgs_magic ||
       hdr.version < k_ui_history_min_version || hdr.version > k_ui_history_version) {
-    f.close(); uiDataRemove(k_ui_msgs_path); return false;   // corrupt header — quarantine so it can't crash/wedge every boot
+    f.close(); uiDataQuarantine(k_ui_msgs_path); return false;   // corrupt header — quarantine so it can't crash/wedge every boot
   }
   const size_t disk_sz =
       (hdr.version >= 5 && hdr.msg_rec_size) ? hdr.msg_rec_size : sizeof(UiHistoryMsg);
-  if (disk_sz == 0 || disk_sz > 4096) { f.close(); uiDataRemove(k_ui_msgs_path); return false; }
+  if (disk_sz == 0 || disk_sz > 4096) { f.close(); uiDataQuarantine(k_ui_msgs_path); return false; }
 
   // The file carries the WRITER's full ring (one record per slot), so its slot
   // count is derived from the file size — NOT from this build's capacity. That
@@ -82365,7 +82922,7 @@ bool UITask::loadMsgsFromStorage() {
   }
   if (file_slots <= 0 ||
       hdr.ui_msg_count > file_slots || hdr.ui_msg_head >= file_slots) {
-    f.close(); uiDataRemove(k_ui_msgs_path); return false;   // header disagrees with the file body
+    f.close(); uiDataQuarantine(k_ui_msgs_path); return false;   // header disagrees with the file body
   }
 
   // Linearize while reading: chronological rank c of file slot i is derived from
@@ -82378,7 +82935,7 @@ bool UITask::loadMsgsFromStorage() {
 
   UiHistoryMsg m{};
   for (int i = 0; i < file_slots; ++i) {
-    if (!readHistoryRec(f, &m, sizeof(m), disk_sz)) { f.close(); uiDataRemove(k_ui_msgs_path); return false; }   // truncated/corrupt record
+    if (!readHistoryRec(f, &m, sizeof(m), disk_sz)) { f.close(); uiDataQuarantine(k_ui_msgs_path); return false; }   // truncated/corrupt record
     const int c = (i - oldest + file_slots) % file_slots;   // chronological rank (0 = oldest)
     if (c < drop || c >= n_file) continue;                  // empty slot / outside the kept window
     UIMessage& d = _ui_msgs[c - drop];
@@ -82423,6 +82980,9 @@ bool UITask::loadMsgsFromSegments() {
   const int nseg = uiSegScan(seqs, k_ui_seg_max, true /*sweep orphaned tmps*/);
   s_seg_count = 0;
   s_seg_total_bytes = 0;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (nseg < 0) s_v19_hist_load_io_failed = true;   // scan location unreadable, not "no segments"
+#endif
   if (nseg <= 0) return false;
   // Commit marker missing => this segment set is an unfinished migration (a
   // power cut between chunk writes). Wipe it and let the caller fall back to
@@ -82433,6 +82993,9 @@ bool UITask::loadMsgsFromSegments() {
     const bool have_marker = (bool)okf;
     if (okf) okf.close();
     if (!have_marker) {
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+      if (v19HistIoBad()) return false;   // unreadable marker is not a missing marker
+#endif
       for (int i = 0; i < nseg; ++i) uiSegRemoveFile(seqs[i]);
       return false;
     }
@@ -82445,6 +83008,9 @@ bool UITask::loadMsgsFromSegments() {
     File f;
     uint16_t rec_sz = 0;
     if (!uiSegOpenValidated(seqs[si], f, &rec_sz)) {
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+      if (v19HistIoBad()) { s_seg_count = 0; s_seg_total_bytes = 0; return false; }
+#endif
       uiSegRemoveFile(seqs[si]);   // quarantine THIS segment only
       continue;
     }
@@ -82468,7 +83034,14 @@ bool UITask::loadMsgsFromSegments() {
       ++w;
       ++nrec;
     }
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+    // A read error looks like EOF; stopping short of the file end is suspect.
+    const bool short_read = f.position() < f.size();
     f.close();
+    if (short_read && v19HistIoBad()) { s_seg_count = 0; s_seg_total_bytes = 0; return false; }
+#else
+    f.close();
+#endif
     info.disk_recs = nrec;
     info.live_recs = nrec;
     info.bytes     = (uint32_t)sizeof(UiSegHeader) + (uint32_t)nrec * (uint32_t)rec_sz;
@@ -82486,7 +83059,13 @@ bool UITask::loadMsgsFromSegments() {
     // The file holds records the table doesn't account for — rewrite it so disk
     // and table agree again (also drops the dead weight for good).
     if (skipped) info.rewrite_open = 1;
-    if (nrec == 0) { uiSegRemoveFile(seqs[si]); continue; }   // header-only husk — reclaim
+    if (nrec == 0) {
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+      if (v19HistIoBad()) { s_seg_count = 0; s_seg_total_bytes = 0; return false; }
+#endif
+      uiSegRemoveFile(seqs[si]);   // header-only husk — reclaim
+      continue;
+    }
     if (s_seg_count < k_ui_seg_max) s_seg[s_seg_count++] = info;
   }
 
@@ -82520,6 +83099,9 @@ bool UITask::loadMsgsFromSegments() {
   const uint32_t min_kept_seq = n_keep > 0 ? _ui_msgs[0].seq : 0;
   int out = 0;
   uint32_t total_bytes = 0;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (v19HistIoBad()) { s_seg_count = 0; s_seg_total_bytes = 0; return false; }   // before any reconcile delete
+#endif
   for (int i = 0; i < s_seg_count; ++i) {
     if (n_keep == 0 || s_seg[i].last_seq < min_kept_seq) {
       uiSegRemoveFile(s_seg[i].first_seq);
@@ -82558,7 +83140,13 @@ bool UITask::loadMsgsFromSegments() {
 // would otherwise shadow it in the loader's precedence order).
 bool UITask::migrateRingToSegments() {
 #if defined(ESP32)
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (s_v19_hist_load_io_failed) return false;   // never rewrite a store the boot load could not read
+#endif
   Serial.println("[chatstore] migration: starting");
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (v19HistIoBad()) return false;   // before removing the marker / earlier segments
+#endif
   uiDataEnsureDirs();
   // The marker goes away FIRST: from here until the verified end of this
   // migration the on-disk segment set is provisional, and a boot that finds it
@@ -82657,6 +83245,21 @@ bool UITask::migrateRingToSegments() {
     okf.print("segstore v1\n");
     okf.close();
   }
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  {   // the old file is the only good copy until the marker reads back
+    bool marker_ok = false;
+    File rk = uiDataOpen(k_ui_seg_ok, FILE_READ);
+    if (rk) { marker_ok = rk.read() == 's'; rk.close(); }
+    if (!marker_ok || v19HistIoBad()) {
+      Serial.println("[chatstore] migration: commit marker not verified; old file kept");
+      s_v19_hist_load_io_failed = true;
+      for (int i = 0; i < s_seg_count; ++i) uiSegRemoveFile(s_seg[i].first_seq);
+      s_seg_count = 0;
+      s_seg_total_bytes = 0;
+      return false;
+    }
+  }
+#endif
   uint32_t total_bytes = 0;
   for (int i = 0; i < s_seg_count; ++i) total_bytes += s_seg[i].bytes;
   s_seg_total_bytes = total_bytes;
@@ -82769,12 +83372,19 @@ bool UITask::loadLegacyHistoryFromStorage() {
 
 bool UITask::loadHistoryFromStorage() {
 #if defined(ESP32)
+  UiPresenceScope presence;   // SPIFFS: one root listing replaces the miss probes below
   const bool have_threads = loadThreadsFromStorage();
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (s_v19_hist_load_io_failed) return false;   // threads quarantine probe failed: touch nothing more
+#endif
   // Format precedence: segments (generation 3) > split v6 single file >
   // legacy combined file. The older loaders are retained as migration
   // readers; whenever one of them supplies the ring, migrateRingToSegments()
   // below converts it (verify-then-delete, rollback on any failure).
   const bool from_segments = loadMsgsFromSegments();
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (s_v19_hist_load_io_failed) return false;   // unreadable store: no cleanup, legacy load or migration
+#endif
   bool have_msgs = from_segments;
   if (!from_segments) {
     // Single-file-era hygiene: a crash mid-flush can orphan a temp file;
@@ -82842,7 +83452,11 @@ bool UITask::loadHistoryFromStorage() {
       _ui_msgs[slot].seq = (uint32_t)(i + 1);
     }
     _ui_seq_next = (uint32_t)_ui_msg_count + 1;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+    if (!migrateRingToSegments()) s_v19_hist_load_io_failed = true;
+#else
     migrateRingToSegments();
+#endif
   }
   return true;
 #else
@@ -82860,6 +83474,9 @@ bool UITask::saveThreadsToStorage() {
     p4StorageCall([](void* p){ auto* a = (A*)p; a->ok = a->t->saveThreadsToStorage(); }, &a);
     return a.ok;
   }
+#endif
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (!s_v19_hist_gen_ok) return false;
 #endif
   WdtHeavyGuard _wg;
   // Write to the tmp, commit with rename: a power cut mid-write leaves the old
@@ -83205,6 +83822,35 @@ static bool uiSegReadRec(File& f, uint16_t disk_sz, UITask::UIMessage* out, uint
 // mid-compact are deleted along the way (boot hygiene).
 static int uiSegScan(uint32_t* out_first_seqs, int max_out, bool sweep_tmps) {
   if (!uiDataFsReady()) return -1;
+  if (uiPresenceActive()) {
+    // Boot load on SPIFFS: the root listing is already in hand (flat names,
+    // empty root), so match "/msgs/seg_*" from it instead of two more scans.
+    const std::vector<String> names = *s_ui_presence;   // copy: sweeps edit the list
+    const size_t dl = strlen(k_ui_seg_dir);
+    int n = 0;
+    for (const String& path : names) {
+      const char* rel = path.c_str();
+      if (strncmp(rel, k_ui_seg_dir, dl) != 0) continue;
+      const char* base = strrchr(rel, '/');
+      base = base ? base + 1 : rel;
+      if (strncmp(base, "seg_", 4) != 0) continue;
+      char* end = nullptr;
+      const unsigned long fs_val = strtoul(base + 4, &end, 10);
+      if (!end || end == base + 4) continue;
+      if (strcmp(end, ".bin") == 0) {
+        if (n < max_out) out_first_seqs[n++] = (uint32_t)fs_val;
+      } else if (sweep_tmps && (strcmp(end, ".bin.tmp") == 0 || strcmp(end, ".bin.tm2") == 0)) {
+        uiDataRemove(rel);
+      }
+    }
+    for (int i = 1; i < n; ++i) {
+      const uint32_t v = out_first_seqs[i];
+      int j = i - 1;
+      while (j >= 0 && out_first_seqs[j] > v) { out_first_seqs[j + 1] = out_first_seqs[j]; --j; }
+      out_first_seqs[j + 1] = v;
+    }
+    return n;
+  }
   char dirpath[80];
   snprintf(dirpath, sizeof dirpath, "%s%s", s_ui_data_root, k_ui_seg_dir);
   File dir = s_ui_data_fs->open(dirpath);
@@ -83642,6 +84288,9 @@ bool UITask::saveMsgsToStorage() {
   // empirically reliable path on the shared SPI bus. Returns true only when
   // everything is durable.
   if (!uiDataFsReady()) return false;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  if (!s_v19_hist_gen_ok) return false;
+#endif
   // A worker that outlived uiHistWaitWorkerIdle's 9 s cap still holds a segment
   // file OPEN. Writing here would remove/rename a path under that open handle:
   // with FF_FS_LOCK=0 the stalled handle keeps writing into clusters the FS has
@@ -84792,7 +85441,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     tzset();
   }
 
-#if defined(TLORA_PAGER) || defined(HELTEC_LORA_V4_R8) || defined(HAS_THINKNODE_M9)
+#if defined(TLORA_PAGER) || defined(HELTEC_LORA_V4_R8) || defined(HAS_THINKNODE_M9) || defined(HAS_ATTAKY_MESH_V19_SD)
   // Boot storage setup may have mounted SD before UITask starts. Synchronize
   // the UI's lifecycle state before tile-backend selection and before the
   // first loop tick can run health/remount logic. (R8: without this the
@@ -84972,7 +85621,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
     WIRE_DBG("[TILE] microSD-tile mode -> caching Wi-Fi tiles on SD /tiles (merges with library)");
   }
 #endif
-#if defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8)
+#if defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)
   // Prefer the SD card for the Wi-Fi tile cache even when "Tiles from SD card"
   // is off. The 4.75 MB tiles partition fills after a few panned screens of
   // downloads and has NO eviction, after which every further tile fetch fails
@@ -84985,7 +85634,7 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   // M9: the card is BUILT IN — always worth walking the full mount ladder.
   if (s_tile_fs != &SD && (sdAdoptLiveMount() || fmSdTryMount())) {
 #else
-  // R8: the Expansion-Kit card is REMOVABLE — follow the boot mount only
+  // R8 / Attaky v1.9: the card is REMOVABLE — follow the boot mount only
   // (adopting is a cached cardType() check; a card-less boot pays nothing and
   // a late-inserted card is adopted by sdHealthTick + mapNoteStorageChanged).
   if (s_tile_fs != &SD && sdAdoptLiveMount()) {
@@ -85166,8 +85815,14 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   _next_threads_flush_ms = 0;
   _msgs_dirty = false;
   _next_msgs_flush_ms = 0;
+#if defined(HAS_ATTAKY_MESH_V19_SD)
   loadHistoryFromStorage();
-#if defined(TLORA_PAGER)
+  s_v19_hist_gen_ok = s_ui_data_fs != nullptr && !s_v19_hist_load_io_failed &&
+                      (s_ui_data_fs != &SD || v19SdIoProbe());
+#else
+  loadHistoryFromStorage();
+#endif
+#if defined(TLORA_PAGER) || defined(HAS_ATTAKY_MESH_V19_SD)
   // From here on, the loaded ring and its filesystem are one atomic history
   // generation. If no backing store was available, wait for a reboot rather
   // than adopting an inserted card whose on-disk history was never loaded.
@@ -88626,8 +89281,13 @@ bool UITask::enableBle() {
 
 void UITask::persistHistoryNow() {
   uiHistWaitWorkerIdle();   // writes below cover strictly newer data
+#if defined(HAS_ATTAKY_MESH_V19_SD)
+  const bool threads_ok = saveThreadsToStorage();
+  s_v19_persist_ok = saveMsgsToStorage() && threads_ok;
+#else
   saveThreadsToStorage();
   saveMsgsToStorage();
+#endif
 }
 
 void UITask::rebootDevice() {
@@ -90425,6 +91085,9 @@ void UITask::loop() {
 
     // Nothing to draw while the panel is dark; skip the render entirely.
     if (!_screen_off) consoleLoop();
+#if defined(HAS_ATTAKY_MESH_MOTOR)
+    attakyHapticPoll();
+#endif
     return;                      // the graphical loop is never entered
   }
 #endif
@@ -91221,7 +91884,12 @@ void UITask::loop() {
   }
 
 #if defined(HAS_TOUCH_UI)
-  if (!g_lv.ready) return;
+  if (!g_lv.ready) {
+#if defined(HAS_ATTAKY_MESH_MOTOR)
+    attakyHapticPoll();
+#endif
+    return;
+  }
 #if defined(HELTEC_LORA_V4_R8)
   r8RotationAskTick(now);
 #endif
@@ -91810,6 +92478,9 @@ void UITask::loop() {
   // POWER_BTN (AW9523 @0x59 P07) toggles the panel. Polled before the screen-off
   // early-outs so it works with the backlight down; it is this board's only wake.
   attakyKeysPoll();
+#if defined(HAS_ATTAKY_MESH_MOTOR)
+  attakyHapticPoll();   // expire the notify pulse; retry a failed park
+#endif
   if (attakyPowerKeyPressed()) {
     if (_screen_off) wakeScreen();
     else             sleepScreen();
@@ -91867,7 +92538,10 @@ void UITask::loop() {
         }
         else if (s_kb_panel) lv_textarea_add_char(akb_ta, '\n');   // enter-sends off: compose multi-line
         else if (cmdLineEnter()) break;   // terminal / admin CLI: run it, keep the field ready
-        else                 lv_event_send(g_lv.keyboard, LV_EVENT_READY, nullptr);  // settings field: confirm
+        else {
+          lv_event_send(g_lv.keyboard, LV_EVENT_READY, nullptr);   // settings field: confirm
+          break;   // READY may hide/rebind the keyboard; refresh akb_ta next loop
+        }
       }
       else if (key == 0x08 || key == 0x7F) taDeletePreviousGrapheme(akb_ta);
       // '#' summons the on-screen keys for this editing session (hideKb clears it),
@@ -92189,7 +92863,7 @@ void UITask::loop() {
 #endif
   uiCp("ui:tail");
 #if (CAP_SD || defined(TLORA_PAGER)) && \
-  (defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HELTEC_LORA_V4_R8) || defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9))
+  (defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HELTEC_LORA_V4_R8) || defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(HAS_ATTAKY_MESH_V19_SD))
   sdRestoreRun();   // intentionally outside the LVGL event/render call stack
 #endif
 #if CAP_REMOTE_ACCESS
@@ -92210,7 +92884,7 @@ void UITask::loop() {
       lv_group_focus_obj(s_nav_last);
   }
 #endif
-#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8)
+#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_THINKNODE_M9) || defined(HELTEC_LORA_V4_R8) || defined(HAS_ATTAKY_MESH_V19_SD)
   // Deferred microSD FAT32 format (runs a couple ticks after the notice paints).
   // f_mkfs blocks the loop for tens of seconds on a big card, so drop the loop
   // watchdog around it (CPU0 idle keeps running, so no reset) to avoid a
@@ -92400,7 +93074,7 @@ static const PopupEnt k_popup_registry[] = {
   { P_OPEN(s_local_sensors_root),    []{ closeLocalSensorsPage(); },      PF_COUNT },   // was in no registry at all
 #endif
   { P_OPEN(s_siginfo_root),          []{ closeSigInfoPopup(); },          PF_COUNT },
-#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9)
+#if defined(HAS_TDECK_GT911) || defined(HAS_TDECK_PRO) || defined(HAS_TANMATSU) || defined(TLORA_PAGER) || defined(HAS_THINKNODE_M9) || defined(HAS_ATTAKY_MESH_V19_SD)
   { P_OPEN(s_fm_img_root),           []{ fmImageClose(); },               PF_COUNT },
   { P_OPEN(s_editor_root),           []{ fmEditorClose(); },              PF_COUNT },
   { P_OPEN(s_fm_prompt),             []{ fmPromptClose(); },              PF_COUNT },
