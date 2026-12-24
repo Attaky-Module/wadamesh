@@ -302,7 +302,9 @@ static const char* kMeshcomodHelpMsg =
   "mqtt status\n"
   "tcp status|on|off\n"
   "ble status|on|off\n"
+#if !defined(DISABLE_WIFI_OTA)
   "ota status|start|netdiag | ota url <https://...bin>\n"
+#endif
   "reboot              restart the device\n"
   "bootloader / dfu    reboot to download mode";
 
@@ -931,6 +933,11 @@ bool MyMesh::handleMeshcomodCommand(const char* text, int text_len) {
   }
 
   if (strncasecmp(p, "ota", 3) == 0 && (p[3] == '\0' || p[3] == ' ' || p[3] == '\t')) {
+#if defined(DISABLE_WIFI_OTA)
+    // Before `ota url` gets to shut the other links down for a download that cannot start.
+    pushMeshcomodReply("ERR: OTA not supported in this build");
+    return true;
+#endif
     p += 3;
     while (*p == ' ' || *p == '\t') p++;
     if (strncasecmp(p, "start", 5) == 0 && (p[5] == '\0' || p[5] == ' ' || p[5] == '\t')) {

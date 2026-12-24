@@ -25,6 +25,7 @@ extra_flags() {
     # Its subject is a board variant header, not shared src/.
     test_crowpanel_sd_codec) echo "-I variants/crowpanel_35" ;;
     test_attaky_tx_power) echo "-I variants/attaky_mesh_series" ;;
+    test_attaky_shared_flash) echo "-I test/attaky_flash_fakes" ;;
     # Compiles the real KeyboardLayouts.cpp against a minimal LVGL stub.
     test_kb_p4_remap) echo "-I test/lvgl_stub -I src/ui-touch" ;;
     test_m9_keyboard) echo "-I test/m9_keyboard_fakes" ;;

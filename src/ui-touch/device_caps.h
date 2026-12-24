@@ -283,7 +283,8 @@
     #define CAP_FILESYSTEM   0
   #endif
   #define CAP_GPS          1
-  #define CAP_OTA          1
+  #define CAP_OTA          0   // updated from the Attaky store, never from the WadaMesh servers
+  #define CAP_FW_UPDATE_CHECK 0
   #define CAP_LOCK_SCREEN  0
 
 #else                                    // ===== Heltec V4 TFT (default) =====

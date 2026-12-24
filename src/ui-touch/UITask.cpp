@@ -10330,6 +10330,12 @@ static void versionCheckUpdateUi() {
   if (!s_update_about_lbl) return;
   const int my_n = firmwareReleaseN();
   char b[140];
+#if defined(ATTAKY_MESH_SERIES) && !CAP_FW_UPDATE_CHECK
+  if (true) {   // nothing is ever checked: the version alone
+    snprintf(b, sizeof b, "%s %s", TR("Firmware"), FIRMWARE_VERSION);
+    lv_obj_set_style_text_color(s_update_about_lbl, lv_color_hex(COLOR_TEXT), LV_PART_MAIN);
+  } else
+#endif
   if (my_n < 0) {
     snprintf(b, sizeof b, TR("Firmware %s\nDevelopment build: the update check is off."), FIRMWARE_VERSION);
     lv_obj_set_style_text_color(s_update_about_lbl, lv_color_hex(COLOR_SUB), LV_PART_MAIN);
@@ -29508,10 +29514,12 @@ static const AdminCmdEntry k_term_cmds[] = {
   { "ble status",                     "ble status" },
   { "ble on",                         "ble on" },
   { "ble off",                        "ble off" },
+#if !defined(DISABLE_WIFI_OTA)
   { "ota status",                     "ota status" },
   { "ota start",                      "ota start" },
   { "ota url <https://...bin>",       "ota url " },
   { "ota netdiag - net check",        "ota netdiag" },
+#endif
   { "[ SYSTEM ]", nullptr },
   { "reboot",                         "reboot" },
   { "bootloader - download mode",     "bootloader" },
